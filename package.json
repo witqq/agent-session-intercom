@@ -1,0 +1,73 @@
+{
+  "name": "agent-session-intercom",
+  "version": "0.1.0",
+  "description": "CLI and typed API for messaging agents in existing Codex app-server sessions",
+  "type": "module",
+  "license": "MIT",
+  "author": "witqq",
+  "engines": {
+    "node": ">=24.18.0"
+  },
+  "packageManager": "pnpm@11.21.0",
+  "bin": {
+    "agent-session-intercom": "./dist/cli.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "docs/AGENT-USAGE.md",
+    "docs/ARCHITECTURE.md",
+    "docs/DEVELOPMENT.md",
+    "docs/TESTING.md",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "postbuild": "chmod +x dist/cli.js",
+    "typecheck": "tsc --noEmit",
+    "lint": "biome lint . --error-on-warnings",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "pretest": "pnpm build",
+    "test": "testfold unit integration",
+    "pretest:unit": "pnpm build",
+    "test:unit": "testfold unit",
+    "pretest:integration": "pnpm build",
+    "test:integration": "testfold integration",
+    "pretest:live": "pnpm build",
+    "test:live": "vitest run tests/live",
+    "pack:check": "node scripts/check-package.mjs",
+    "verify": "pnpm typecheck && pnpm lint && pnpm format:check && pnpm test && pnpm pack:check",
+    "prepare": "husky"
+  },
+  "dependencies": {
+    "commander": "15.0.0",
+    "ws": "8.21.3",
+    "zod": "4.4.3"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.5.8",
+    "@types/node": "24.13.3",
+    "@types/ws": "8.18.1",
+    "@vitest/coverage-v8": "4.1.10",
+    "husky": "9.1.7",
+    "lint-staged": "17.3.0",
+    "prettier": "3.9.6",
+    "testfold": "0.3.0",
+    "typescript": "7.0.2",
+    "vitest": "4.1.10"
+  },
+  "lint-staged": {
+    "*.{js,mjs,ts}": [
+      "biome lint --error-on-warnings",
+      "prettier --check"
+    ],
+    "*.{json,md,yml,yaml}": "prettier --check"
+  }
+}

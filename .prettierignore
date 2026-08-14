@@ -1,0 +1,6 @@
+dist/
+node_modules/
+test-results/
+coverage/
+agent_temp_files_local/
+pnpm-lock.yaml

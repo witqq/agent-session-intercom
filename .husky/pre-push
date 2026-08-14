@@ -1,0 +1,7 @@
+#!/usr/bin/env sh
+
+branch="$(git branch --show-current)"
+if [ "$branch" = "main" ] || [ "$branch" = "master" ]; then
+  echo "Direct pushes from $branch are blocked; use a feature branch and review." >&2
+  exit 1
+fi
