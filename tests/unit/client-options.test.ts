@@ -17,4 +17,13 @@ describe('app-server client options', () => {
       );
     },
   );
+
+  it.each([0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY])(
+    'rejects invalid connection timeout %s during construction',
+    (connectTimeoutMs) => {
+      expect(() => new AppServerClient({ socketPath: '/socket', connectTimeoutMs })).toThrow(
+        'connectTimeoutMs must be a positive safe integer',
+      );
+    },
+  );
 });

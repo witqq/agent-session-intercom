@@ -23,12 +23,14 @@ const rpcResponseSchema = z.object({
 export interface AppServerClientOptions {
   readonly socketPath: string;
   readonly requestTimeoutMs?: number;
+  readonly connectTimeoutMs?: number;
   readonly clientVersion?: string;
 }
 
 export class AppServerClient {
   readonly #socketPath: string;
   readonly #requestTimeoutMs: number;
+  readonly #connectTimeoutMs: number;
   readonly #clientVersion: string;
   readonly #pending = new Map<number, PendingRequest>();
   #socket: WebSocket | undefined;
@@ -39,6 +41,10 @@ export class AppServerClient {
     this.#requestTimeoutMs = validatePositiveSafeInteger(
       options.requestTimeoutMs ?? 20_000,
       'requestTimeoutMs',
+    );
+    this.#connectTimeoutMs = validatePositiveSafeInteger(
+      options.connectTimeoutMs ?? this.#requestTimeoutMs,
+      'connectTimeoutMs',
     );
     this.#clientVersion = validateNonBlankString(options.clientVersion ?? '0.1.0', 'clientVersion');
   }
@@ -57,11 +63,23 @@ export class AppServerClient {
     socket.on('error', (error) => this.#handleSocketError(socket, error));
 
     await new Promise<void>((resolve, reject) => {
+      const timeout = setTimeout(() => {
+        socket.off('open', onOpen);
+        socket.off('error', onError);
+        if (this.#socket === socket) {
+          this.#socket = undefined;
+        }
+        socket.terminate();
+        reject(new Error('Codex app-server connection timed out'));
+      }, this.#connectTimeoutMs);
+      timeout.unref();
       const onOpen = (): void => {
+        clearTimeout(timeout);
         socket.off('error', onError);
         resolve();
       };
       const onError = (error: Error): void => {
+        clearTimeout(timeout);
         socket.off('open', onOpen);
         reject(safeTransportError('Cannot connect to Codex app-server Unix socket', error));
       };

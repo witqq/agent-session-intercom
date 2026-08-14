@@ -24,6 +24,14 @@ export interface FakeAppServerOptions {
   readonly includeActiveTurn?: boolean;
   readonly threadPageCount?: number;
   readonly protocolErrorMethod?: string;
+  readonly responseDelayMs?: number;
+  readonly threadId?: string;
+  readonly threadListPages?: readonly (readonly string[])[];
+  readonly threadName?: string;
+  readonly threadCwd?: string;
+  readonly initializeGate?: Promise<void>;
+  readonly onRequest?: (request: RecordedRequest) => void;
+  readonly onConnectionChange?: (change: 1 | -1) => void;
 }
 
 export async function startFakeAppServer(options: FakeAppServerOptions): Promise<FakeAppServer> {
@@ -41,9 +49,12 @@ export async function startFakeAppServer(options: FakeAppServerOptions): Promise
   });
 
   webSocketServer.on('connection', (socket, upgradeRequest) => {
-    socket.on('message', (data) => {
+    options.onConnectionChange?.(1);
+    socket.once('close', () => options.onConnectionChange?.(-1));
+    socket.on('message', async (data) => {
       const request = requestSchema.parse(JSON.parse(data.toString()));
       requests.push(request);
+      options.onRequest?.(request);
       if (request.id === undefined) {
         return;
       }
@@ -54,8 +65,20 @@ export async function startFakeAppServer(options: FakeAppServerOptions): Promise
       if (request.method === 'thread/list') {
         threadListCallCount += 1;
       }
+      if (request.method === 'initialize' && options.initializeGate !== undefined) {
+        await options.initializeGate;
+      }
       const result = responseFor(request, options, threadListCallCount);
-      socket.send(JSON.stringify({ id: request.id, result }));
+      const sendResponse = (): void => {
+        if (socket.readyState === 1) {
+          socket.send(JSON.stringify({ id: request.id, result }));
+        }
+      };
+      if (options.responseDelayMs === undefined) {
+        sendResponse();
+      } else {
+        setTimeout(sendResponse, options.responseDelayMs).unref();
+      }
     });
   });
 
@@ -92,11 +115,17 @@ function responseFor(
     case 'initialize':
       return { userAgent: 'fake-app-server' };
     case 'thread/list':
+      if (options.threadListPages !== undefined) {
+        return configuredThreadListPage(request, options);
+      }
       return {
         data: [
           {
-            ...threadFixture(options.threadStatus, false, options.includeActiveTurn),
-            id: `thread-target-${threadListCallCount}`,
+            ...threadFixture(options, false),
+            id:
+              options.threadId === undefined
+                ? `thread-target-${threadListCallCount}`
+                : `${options.threadId}-${threadListCallCount}`,
           },
         ],
         nextCursor:
@@ -105,9 +134,9 @@ function responseFor(
             : null,
       };
     case 'thread/read':
-      return { thread: threadFixture(options.threadStatus, true, options.includeActiveTurn) };
+      return { thread: threadFixture(options, true) };
     case 'thread/resume':
-      return { thread: threadFixture('idle', true, options.includeActiveTurn) };
+      return { thread: threadFixture({ ...options, threadStatus: 'idle' }, true) };
     case 'turn/start':
       return { turn: { id: 'turn-new', status: 'inProgress' } };
     case 'turn/steer':
@@ -117,16 +146,39 @@ function responseFor(
   }
 }
 
-function threadFixture(
-  status: FakeAppServerOptions['threadStatus'],
-  includeTurns: boolean,
-  includeActiveTurnOption: boolean | undefined,
-): Record<string, unknown> {
-  const includeActiveTurn = includeActiveTurnOption ?? true;
+function configuredThreadListPage(
+  request: RecordedRequest,
+  options: FakeAppServerOptions,
+): unknown {
+  const params = request.params as { readonly cursor?: unknown } | undefined;
+  const cursor = params?.cursor;
+  const pageIndex =
+    cursor === null || cursor === undefined
+      ? 0
+      : typeof cursor === 'string' && /^cursor-\d+$/.test(cursor)
+        ? Number(cursor.slice('cursor-'.length))
+        : -1;
+  const pages = options.threadListPages ?? [];
+  const ids = pageIndex < 0 ? undefined : pages[pageIndex];
+  if (ids === undefined) {
+    throw new Error(`Unexpected fake thread/list cursor: ${String(cursor)}`);
+  }
   return {
-    id: 'thread-target',
-    name: 'Target agent',
-    cwd: '/workspace/target-project',
+    data: ids.map((id) => ({ ...threadFixture(options, false), id })),
+    nextCursor: pageIndex + 1 < pages.length ? `cursor-${pageIndex + 1}` : null,
+  };
+}
+
+function threadFixture(
+  options: FakeAppServerOptions,
+  includeTurns: boolean,
+): Record<string, unknown> {
+  const includeActiveTurn = options.includeActiveTurn ?? true;
+  const status = options.threadStatus;
+  return {
+    id: options.threadId ?? 'thread-target',
+    name: options.threadName ?? 'Target agent',
+    cwd: options.threadCwd ?? '/workspace/target-project',
     updatedAt: 1_786_000_000,
     status: { type: status },
     ...(includeTurns && status === 'active' && includeActiveTurn

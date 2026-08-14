@@ -18,6 +18,11 @@ export interface ThreadListParams {
   readonly searchTerm?: string;
 }
 
+export type ThreadMembershipResult =
+  | { readonly status: 'found'; readonly thread: CodexThread }
+  | { readonly status: 'absent' }
+  | { readonly status: 'indeterminate' };
+
 const ADDRESSABLE_SOURCE_KINDS = [
   'cli',
   'vscode',
@@ -32,6 +37,7 @@ const ADDRESSABLE_SOURCE_KINDS = [
 ] as const;
 
 export const MAX_THREAD_LIST_LIMIT = 500;
+const THREAD_MEMBERSHIP_PAGE_LIMIT = 100;
 
 export function validateThreadListLimit(limit: number, label = 'Thread list limit'): number {
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_THREAD_LIST_LIMIT) {
@@ -85,4 +91,33 @@ export async function readThread(client: AppServerClient, threadId: string): Pro
     await client.request('thread/read', { threadId: validatedThreadId, includeTurns: true }),
   );
   return result.thread;
+}
+
+export async function findThreadById(
+  client: AppServerClient,
+  threadId: string,
+): Promise<ThreadMembershipResult> {
+  const validatedThreadId = validateThreadId(threadId);
+  let cursor: string | null = null;
+  const observedCursors = new Set<string>();
+
+  for (let page = 0; page < THREAD_MEMBERSHIP_PAGE_LIMIT; page += 1) {
+    const result = threadListResultSchema.parse(
+      await client.request('thread/list', buildThreadListParams({}, cursor, 100)),
+    );
+    const thread = result.data.find((candidate) => candidate.id === validatedThreadId);
+    if (thread !== undefined) {
+      return { status: 'found', thread };
+    }
+    if (result.nextCursor === null) {
+      return { status: 'absent' };
+    }
+    if (observedCursors.has(result.nextCursor)) {
+      return { status: 'indeterminate' };
+    }
+    observedCursors.add(result.nextCursor);
+    cursor = result.nextCursor;
+  }
+
+  return { status: 'indeterminate' };
 }

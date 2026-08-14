@@ -31,6 +31,16 @@ Production source reads environment variables only in `src/config/environment.ts
 - `CODEX_HOME`: Codex data directory used to derive the default control socket.
 - `CODEX_THREAD_ID`: current Codex thread, used automatically as sender identity and reply address.
 - `AGENT_SESSION_INTERCOM_TIMEOUT_MS`: positive JSON-RPC request timeout in milliseconds.
+- `AGENT_SESSION_INTERCOM_DISCOVERY_TIMEOUT_MS`: positive per-endpoint discovery connection/request
+  timeout; default `2000`.
+- `AGENT_SESSION_INTERCOM_DISCOVERY_CONCURRENCY`: concurrent endpoint probe limit from 1 through 16;
+  default `4`.
+
+Session discovery always considers the default socket derived from `CODEX_HOME` and additionally considers
+`CODEX_APP_SERVER_SOCKET` when set. The endpoint registry is
+`$CODEX_HOME/agent-session-intercom/state.json`; production code does not accept a separate state-path
+override. Custom endpoints enter it only after `endpoints add` or a successful explicit `--socket`
+connection.
 
 No credential is required for the local Unix socket. Do not add secrets or machine-specific paths to the
 repository.

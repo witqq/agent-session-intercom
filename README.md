@@ -19,8 +19,10 @@ npm link
 agent-session-intercom --help
 ```
 
-The default socket is resolved from `CODEX_APP_SERVER_SOCKET`, then from `CODEX_HOME`, then from the
-current user's Codex data directory. Pass `--socket <path>` to select another existing Unix socket.
+Session discovery checks the default control socket under `CODEX_HOME`, an optional
+`CODEX_APP_SERVER_SOCKET`, and previously registered custom sockets. Pass `--socket <path>` for a
+single-endpoint query. A successful explicit connection registers its canonical endpoint for later
+discovery; an environment-only endpoint stays ephemeral.
 
 ## List sessions
 
@@ -30,10 +32,31 @@ agent-session-intercom sessions --search "report" --json
 agent-session-intercom sessions --cwd "$PWD" --ndjson
 ```
 
-The default listing contains thread id, title, status, timestamp, and only the basename of the project
-directory. It does not return transcript contents or the absolute working directory. The CLI and typed API
-accept integer limits from 1 through 500. The CLI rejects invalid values before connecting; the typed API
-rejects them before issuing a `thread/list` request.
+The listing probes candidate endpoints concurrently with bounded connection timeouts. One stale socket is
+reported as unreachable without hiding sessions from healthy endpoints. Each session contains a stable
+endpoint id and composite address such as `ep_xxx:thread-id`, plus thread id, title, status, timestamp, and
+only the basename of the project directory. It does not return socket paths, transcript contents, or the
+absolute working directory. The CLI and typed APIs accept integer limits from 1 through 500 and reject
+invalid values before issuing a `thread/list` request.
+Human output includes a safe endpoint-id/source line for every unreachable candidate, so a partial or
+all-failed discovery is not presented as a complete empty result.
+
+## Manage custom endpoints
+
+```bash
+agent-session-intercom endpoints add /path/to/app-server.sock --label reports --json
+agent-session-intercom endpoints list --json
+agent-session-intercom endpoints remove <endpoint-id> --json
+```
+
+`endpoints add` verifies the existing app-server before saving it. The private registry is stored under
+`CODEX_HOME` with user-only permissions. Default output contains the stable endpoint id, optional label,
+and reachability only; the socket mapping remains private. Custom filesystem socket paths cannot be
+enumerated automatically, so register each one once or use it successfully through `--socket`. The
+registry accepts up to 62 custom endpoints, reserving discovery capacity for the default and environment
+sources. If that catalog is full, an explicitly selected live socket remains usable; JSON output reports
+`registration: "registry-full"` (or `endpointRegistration` for `send`) and human output warns that the
+endpoint was not persisted.
 
 ## Send a message
 
@@ -42,6 +65,14 @@ agent-session-intercom send <target-thread-id> "Please review the report." \
   --from-project <sender-project> \
   --json
 ```
+
+Use the composite `endpointId:threadId` returned by `sessions` to select an endpoint directly. A bare
+thread id is resolved across reachable candidates when it has one match; duplicate matches fail without
+delivery and require the composite address or an explicit `--socket`. When complete membership scanning has
+no match, the configured single-socket route remains the compatibility fallback.
+Bare-id resolution paginates each reachable endpoint to establish membership beyond the ordinary
+500-session display limit. If pagination fails, cycles, or reaches its safety ceiling before absence can be
+proved, the command rejects and requires a composite address or explicit socket instead of guessing.
 
 Inside Codex, the CLI reads the sender and reply address from `CODEX_THREAD_ID`. Non-Codex callers must
 pass `--from-thread <sender-thread-id>`; the option also provides an explicit override. The target receives
@@ -80,7 +111,16 @@ explicit reply address, and non-empty text. The socket path is not part of the e
 ## Typed API
 
 ```ts
-import { AppServerClient, listThreads, sendMessage } from 'agent-session-intercom';
+import {
+  AppServerClient,
+  collectEndpointCandidates,
+  discoverSessions,
+  listThreads,
+  loadEnvironment,
+  LocalStateStore,
+  resolveTarget,
+  sendMessage,
+} from 'agent-session-intercom';
 
 const client = new AppServerClient({ socketPath });
 await client.connect();
@@ -95,9 +135,23 @@ await sendMessage(client, {
   },
 });
 await client.close();
+
+const environment = loadEnvironment();
+const store = new LocalStateStore(environment.statePath);
+const candidates = await collectEndpointCandidates({ environment, store });
+const discovered = await discoverSessions({ candidates, store, limit: 20 });
+const firstSession = discovered.flatMap((endpoint) => endpoint.sessions)[0];
+if (firstSession === undefined) throw new Error('No session is reachable');
+const target = await resolveTarget({
+  address: firstSession.address,
+  environment,
+  store,
+});
 ```
 
-Callers own target selection and must reject ambiguity before calling `sendMessage`.
+The low-level `listThreads` and `sendMessage` API remains available for callers that already selected one
+connection. Multi-endpoint callers use `collectEndpointCandidates`, `discoverSessions`, and `resolveTarget`;
+the resolver rejects ambiguous bare thread ids before `sendMessage` is called.
 
 ## Machine output and errors
 
@@ -120,8 +174,8 @@ the active npm global bin directory is in `PATH`, then run `agent-session-interc
 ### Cannot connect to the Unix socket
 
 Confirm that the Codex app-server is already running and its control socket exists. Set
-`CODEX_APP_SERVER_SOCKET` or pass `--socket <path>` for a non-default existing socket. The CLI will not
-start a replacement app-server.
+`CODEX_APP_SERVER_SOCKET`, register it with `endpoints add`, or pass `--socket <path>` for a non-default
+existing socket. The CLI will not start a replacement app-server.
 
 ### Target is active but has no in-progress turn
 

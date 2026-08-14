@@ -3,4 +3,5 @@ node_modules/
 test-results/
 coverage/
 agent_temp_files_local/
+moira-ws/
 pnpm-lock.yaml

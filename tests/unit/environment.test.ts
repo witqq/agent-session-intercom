@@ -42,4 +42,38 @@ describe('agent environment', () => {
   it('uses a non-empty project label for the filesystem root', () => {
     expect(loadEnvironment({ CODEX_HOME: '/codex-home' }, '/').defaultProjectName).toBe('root');
   });
+
+  it('derives private state and default endpoint paths from the isolated Codex home', () => {
+    expect(loadEnvironment({ CODEX_HOME: '/isolated-codex-home' })).toMatchObject({
+      defaultSocketPath: '/isolated-codex-home/app-server-control/app-server-control.sock',
+      socketPath: '/isolated-codex-home/app-server-control/app-server-control.sock',
+      socketSource: 'default',
+      statePath: '/isolated-codex-home/agent-session-intercom/state.json',
+      discoveryTimeoutMs: 2_000,
+      discoveryConcurrency: 4,
+    });
+  });
+
+  it('marks an environment endpoint as ephemeral configuration', () => {
+    expect(
+      loadEnvironment({
+        CODEX_HOME: '/isolated-codex-home',
+        CODEX_APP_SERVER_SOCKET: '/test-owned/app-server.sock',
+      }),
+    ).toMatchObject({
+      defaultSocketPath: '/isolated-codex-home/app-server-control/app-server-control.sock',
+      environmentSocketPath: '/test-owned/app-server.sock',
+      socketPath: '/test-owned/app-server.sock',
+      socketSource: 'environment',
+    });
+  });
+
+  it.each([
+    ['AGENT_SESSION_INTERCOM_DISCOVERY_TIMEOUT_MS', '0'],
+    ['AGENT_SESSION_INTERCOM_DISCOVERY_TIMEOUT_MS', '1.5'],
+    ['AGENT_SESSION_INTERCOM_DISCOVERY_CONCURRENCY', '0'],
+    ['AGENT_SESSION_INTERCOM_DISCOVERY_CONCURRENCY', '17'],
+  ])('rejects invalid discovery setting %s=%s', (name, value) => {
+    expect(() => loadEnvironment({ CODEX_HOME: '/isolated-codex-home', [name]: value })).toThrow();
+  });
 });

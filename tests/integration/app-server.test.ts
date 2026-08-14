@@ -1,11 +1,20 @@
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import type { EnvironmentConfig } from '../../src/config/environment.js';
+import { resolveTarget } from '../../src/core/resolve-target.js';
 import {
   AppServerClient,
+  createEndpointCandidate,
+  discoverSessions,
   intercomEnvelopeSchema,
   listThreads,
+  probeEndpoint,
   readThread,
   sendMessage,
 } from '../../src/index.js';
+import { LocalStateStore } from '../../src/state/local-state.js';
 import {
   startFakeAppServer,
   type FakeAppServer,
@@ -46,6 +55,111 @@ describe('existing Codex app-server transport', () => {
     expect(threads.map((thread) => thread.id)).toEqual(['thread-target-1', 'thread-target-2']);
     expect(server.requests.filter((request) => request.method === 'thread/list')).toHaveLength(2);
     await client.close();
+  });
+
+  it('never starts more endpoint probes than the configured concurrency', async () => {
+    let releaseInitialize!: () => void;
+    const initializeGate = new Promise<void>((resolve) => {
+      releaseInitialize = resolve;
+    });
+    let releaseObservation!: () => void;
+    const observationReady = new Promise<void>((resolve) => {
+      releaseObservation = resolve;
+    });
+    let initializeCount = 0;
+    let activeConnections = 0;
+    let peakConnections = 0;
+    const fakeServer = await startFakeAppServer({
+      threadStatus: 'idle',
+      initializeGate,
+      onRequest: (request) => {
+        if (request.method === 'initialize') {
+          initializeCount += 1;
+          if (initializeCount === 2) {
+            releaseObservation();
+          }
+        }
+      },
+      onConnectionChange: (change) => {
+        activeConnections += change;
+        peakConnections = Math.max(peakConnections, activeConnections);
+      },
+    });
+    server = fakeServer;
+    const candidate = await createEndpointCandidate(fakeServer.socketPath, 'registered');
+    const candidates = Array.from({ length: 4 }, () => candidate);
+
+    const discovery = discoverSessions({
+      candidates,
+      concurrency: 2,
+      discoveryTimeoutMs: 1_000,
+      requestTimeoutMs: 1_000,
+    });
+    await observationReady;
+    await new Promise<void>((resolve) => setImmediate(resolve));
+
+    expect(initializeCount).toBe(2);
+    expect(peakConnections).toBe(2);
+    releaseInitialize();
+    const results = await discovery;
+    expect(results).toHaveLength(4);
+    expect(results.every((result) => result.status === 'reachable')).toBe(true);
+    expect(peakConnections).toBe(2);
+  });
+
+  it.each([0, 17])(
+    'rejects public bare-target concurrency %s before connecting',
+    async (discoveryConcurrency) => {
+      const root = await mkdtemp(join(tmpdir(), 'agent-session-intercom-resolver-'));
+      server = await startFakeAppServer({ threadStatus: 'idle' });
+      const environment: EnvironmentConfig = {
+        codexHome: root,
+        defaultSocketPath: server.socketPath,
+        socketPath: server.socketPath,
+        socketSource: 'default',
+        statePath: join(root, 'state.json'),
+        defaultProjectName: 'test',
+        requestTimeoutMs: 100,
+        discoveryTimeoutMs: 100,
+        discoveryConcurrency,
+      };
+
+      try {
+        await expect(
+          resolveTarget({
+            address: 'thread-must-not-fallback',
+            environment,
+            store: new LocalStateStore(environment.statePath),
+          }),
+        ).rejects.toThrow('Discovery concurrency');
+        expect(server.requests).toEqual([]);
+      } finally {
+        await rm(root, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it('rejects forged endpoint candidates before opening an app-server connection', async () => {
+    server = await startFakeAppServer({ threadStatus: 'idle' });
+    const valid = await createEndpointCandidate(server.socketPath, 'registered');
+    const forgedCandidates = [
+      { ...valid, endpointId: 'forged' },
+      { ...valid, source: 'invalid' },
+      { ...valid, socketPath: 'relative/app-server.sock' },
+    ];
+
+    for (const forged of forgedCandidates) {
+      await expect(
+        discoverSessions({ candidates: [forged as unknown as typeof valid] }),
+      ).rejects.toThrow('Endpoint candidate is invalid');
+      await expect(
+        probeEndpoint(forged as unknown as typeof valid, {
+          requestTimeoutMs: 10,
+          discoveryTimeoutMs: 10,
+        }),
+      ).rejects.toThrow('Endpoint candidate is invalid');
+    }
+    expect(server.requests).toEqual([]);
   });
 
   it('rejects invalid public limits before issuing a thread/list request', async () => {

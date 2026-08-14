@@ -13,12 +13,21 @@
 - [ ] `test-results/summary.json` reports success and nonzero test counts.
 - [ ] Failures were diagnosed from artifacts before rerunning.
 - [ ] No normal test contacted a real Codex app-server or opened a TCP port.
+- [ ] Every stateful CLI test used a fresh temporary `CODEX_HOME`, scrubbed inherited production endpoint
+      variables, and accounted for contacted fake endpoints.
 
 ## Protocol and safety
 
 - [ ] Active delivery supplies the observed `expectedTurnId`; idle/not-loaded delivery does not steer.
 - [ ] Every message contains sender metadata and a reply address.
 - [ ] Ambiguous addressing, inconsistent thread state, and protocol errors fail explicitly.
+- [ ] Multi-endpoint discovery reports healthy and stale candidates independently and never emits raw
+      socket paths.
+- [ ] Human session output identifies unreachable endpoints, and bare-thread routing proves full bounded
+      membership rather than inferring uniqueness from display limits.
+- [ ] Explicit list/send remains usable with an observable non-persistence status when the endpoint registry
+      is full.
+- [ ] Endpoint registry state is versioned, user-private, atomic, and safe under concurrent writers.
 - [ ] CLI output contains no credentials, raw transcript bodies, full home paths, or raw protocol frames.
 
 ## Package and documentation

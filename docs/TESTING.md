@@ -2,8 +2,9 @@
 
 ## Test tiers
 
-- `unit`: pure envelope, address, discovery-limit, environment, and client-option validation.
-- `integration`: the real WebSocket-over-Unix client against an in-process fake app-server.
+- `unit`: envelope, endpoint identity, bounded discovery, environment, and client-option validation.
+- `integration`: the real WebSocket-over-Unix client against isolated in-process fake app-servers, plus
+  private registry filesystem and concurrent-writer behavior.
 - `live`: opt-in, read-only smoke against the already-running local app-server.
 
 ## Commands
@@ -31,8 +32,21 @@ all delivery behavior is verified against the isolated fake Unix app-server.
 
 ## Isolation
 
-Integration tests create a unique filesystem socket in the operating system's temporary directory. They
-do not use a TCP URL or port and cannot reach the real app-server unless the live opt-in variable is set.
-The fake server records every JSON-RPC method so tests can assert that an active target was steered and a
-not-loaded target was resumed before a new turn. It also injects a malformed WebSocket frame to prove that
-a connected transport failure rejects the pending operation instead of becoming an uncaught process error.
+Integration fake servers create unique filesystem sockets in the operating system's temporary directory;
+they never use TCP. Every stateful CLI test also creates a unique temporary `CODEX_HOME`, passes it only to
+that test's child processes, and removes inherited production socket, source-endpoint, thread-id, state,
+and discovery settings before applying test-owned values. Cleanup removes both the fake sockets and state.
+Consequently normal discovery can probe only the missing default path inside that temporary home and the
+fake endpoints explicitly registered by the test; it cannot read the user's catalog or default control
+socket.
+
+The fake server records every JSON-RPC method. Discovery tests account for every contacted live endpoint
+and assert that only handshake and `thread/list` requests occurred. A controlled initialize gate observes
+the actual peak connection count without sleeps. Duplicate-thread tests require ambiguity rejection before
+`thread/read` or a turn, including a duplicate placed after 500 summaries, while composite and unique
+targets prove valid routing still delivers to a fake. Full-registry integration proves explicit list/send
+remain usable and visibly report non-persistence. Human-output cases distinguish mixed and all-unreachable
+discovery from a genuinely empty successful result. Delivery tests assert that an active target was steered
+and a not-loaded target was resumed before a new turn. The fake also injects a malformed WebSocket frame to
+prove that a connected transport failure rejects the pending operation instead of becoming an uncaught
+process error.
