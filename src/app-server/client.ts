@@ -7,6 +7,34 @@ interface PendingRequest {
   readonly resolve: (value: unknown) => void;
   readonly reject: (error: Error) => void;
   readonly timeout: NodeJS.Timeout;
+  dispatched: boolean;
+}
+
+export type AppServerRequestPhase = 'pre-dispatch' | 'post-dispatch' | 'response';
+
+export class AppServerRequestError extends Error {
+  public readonly method: string;
+  public readonly phase: AppServerRequestPhase;
+  public readonly code?: number;
+
+  public constructor(
+    method: string,
+    phase: AppServerRequestPhase,
+    options: { readonly code?: number; readonly message?: string } = {},
+  ) {
+    super(
+      options.message ??
+        (options.code === undefined
+          ? `${method} failed during ${phase}`
+          : `${method} failed with app-server error ${options.code}`),
+    );
+    this.name = 'AppServerRequestError';
+    this.method = method;
+    this.phase = phase;
+    if (options.code !== undefined) {
+      this.code = options.code;
+    }
+  }
 }
 
 const rpcResponseSchema = z.object({
@@ -70,7 +98,11 @@ export class AppServerClient {
           this.#socket = undefined;
         }
         socket.terminate();
-        reject(new Error('Codex app-server connection timed out'));
+        reject(
+          new AppServerRequestError('initialize', 'pre-dispatch', {
+            message: 'Codex app-server connection timed out',
+          }),
+        );
       }, this.#connectTimeoutMs);
       timeout.unref();
       const onOpen = (): void => {
@@ -81,20 +113,30 @@ export class AppServerClient {
       const onError = (error: Error): void => {
         clearTimeout(timeout);
         socket.off('open', onOpen);
-        reject(safeTransportError('Cannot connect to Codex app-server Unix socket', error));
+        reject(
+          new AppServerRequestError('initialize', 'pre-dispatch', {
+            message: safeTransportError('Cannot connect to Codex app-server Unix socket', error)
+              .message,
+          }),
+        );
       };
       socket.once('open', onOpen);
       socket.once('error', onError);
     });
 
-    await this.request('initialize', {
-      clientInfo: {
-        name: 'agent_session_intercom',
-        title: 'Agent Session Intercom',
-        version: this.#clientVersion,
-      },
-    });
-    this.notify('initialized', {});
+    try {
+      await this.request('initialize', {
+        clientInfo: {
+          name: 'agent_session_intercom',
+          title: 'Agent Session Intercom',
+          version: this.#clientVersion,
+        },
+      });
+      this.notify('initialized', {});
+    } catch (error) {
+      await this.close();
+      throw error;
+    }
   }
 
   public request(method: string, params: unknown): Promise<unknown> {
@@ -105,11 +147,25 @@ export class AppServerClient {
     return new Promise((resolve, reject) => {
       const timeout = setTimeout(() => {
         this.#pending.delete(id);
-        reject(new Error(`${method} timed out after ${this.#requestTimeoutMs}ms`));
+        reject(
+          new AppServerRequestError(method, pending.dispatched ? 'post-dispatch' : 'pre-dispatch'),
+        );
       }, this.#requestTimeoutMs);
       timeout.unref();
-      this.#pending.set(id, { method, resolve, reject, timeout });
-      socket.send(JSON.stringify({ method, id, params }));
+      const pending: PendingRequest = { method, resolve, reject, timeout, dispatched: false };
+      this.#pending.set(id, pending);
+      socket.send(JSON.stringify({ method, id, params }), (error) => {
+        if (!this.#pending.has(id)) {
+          return;
+        }
+        if (error != null) {
+          this.#pending.delete(id);
+          clearTimeout(timeout);
+          reject(new AppServerRequestError(method, 'pre-dispatch'));
+          return;
+        }
+        pending.dispatched = true;
+      });
     });
   }
 
@@ -162,9 +218,9 @@ export class AppServerClient {
 
     if (parsedResponse.data.error !== undefined) {
       pending.reject(
-        new Error(
-          `${pending.method} failed with app-server error ${parsedResponse.data.error.code}`,
-        ),
+        new AppServerRequestError(pending.method, 'response', {
+          code: parsedResponse.data.error.code,
+        }),
       );
       return;
     }
@@ -174,7 +230,14 @@ export class AppServerClient {
   #rejectAll(error: Error): void {
     for (const pending of this.#pending.values()) {
       clearTimeout(pending.timeout);
-      pending.reject(error);
+      pending.reject(
+        error instanceof AppServerRequestError
+          ? error
+          : new AppServerRequestError(
+              pending.method,
+              pending.dispatched ? 'post-dispatch' : 'pre-dispatch',
+            ),
+      );
     }
     this.#pending.clear();
   }

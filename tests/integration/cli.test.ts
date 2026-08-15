@@ -5,7 +5,11 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { endpointIdForCanonicalPath, MAX_REGISTERED_ENDPOINTS } from '../../src/index.js';
+import {
+  endpointIdForCanonicalPath,
+  intercomEnvelopeV2Schema,
+  MAX_REGISTERED_ENDPOINTS,
+} from '../../src/index.js';
 import { startFakeAppServer, type FakeAppServer } from '../helpers/fake-app-server.js';
 
 const execFileAsync = promisify(execFile);
@@ -175,7 +179,7 @@ describe('CLI machine contract', () => {
     expect(JSON.parse(failure.stderr ?? '')).toEqual({
       type: 'error',
       version: 1,
-      message: 'initialize timed out after 10ms',
+      message: 'initialize failed during post-dispatch',
     });
     expect(failure.stderr).not.toContain(server.socketPath);
     expect(server.requests.map((request) => request.method)).toEqual(['initialize']);
@@ -242,7 +246,8 @@ describe('CLI machine contract', () => {
     await writeFile(statePath, `${JSON.stringify({ schemaVersion: 1, endpoints })}\n`, {
       mode: 0o600,
     });
-    const server = await createFakeServer({ threadStatus: 'idle' });
+    const server = await createDeliveryServer({ threadStatus: 'idle' });
+    const sourceEndpointId = endpointIdForCanonicalPath(await realpath(server.socketPath));
 
     const { stdout: sessionsOutput } = await runCli([
       'sessions',
@@ -256,6 +261,8 @@ describe('CLI machine contract', () => {
       'test-only message',
       '--from-thread',
       'thread-sender',
+      '--from-endpoint',
+      sourceEndpointId,
       '--socket',
       server.socketPath,
       '--json',
@@ -263,10 +270,12 @@ describe('CLI machine contract', () => {
 
     expect(JSON.parse(sessionsOutput)).toMatchObject({
       endpoints: [{ status: 'reachable', registration: 'registry-full' }],
-      sessions: [expect.objectContaining({ threadId: 'thread-target-1' })],
+      sessions: expect.arrayContaining([expect.objectContaining({ threadId: 'thread-target-1' })]),
     });
     expect(JSON.parse(sendOutput)).toMatchObject({
-      type: 'message-accepted',
+      type: 'message-delivery',
+      version: 2,
+      status: 'delivered',
       endpointRegistration: 'registry-full',
       acceptedBy: 'turn/start',
     });
@@ -428,6 +437,35 @@ describe('CLI machine contract', () => {
     });
   });
 
+  it.each([
+    ['--retry-count', '6'],
+    ['--retry-delay-ms', '10001'],
+    ['--retry-backoff', '4.1'],
+    ['--retry-jitter', '1.1'],
+    ['--ttl-ms', '0'],
+    ['--message-id', 'not-a-uuid'],
+  ])('rejects invalid reliable send option %s=%s before connecting', async (option, value) => {
+    const server = await createDeliveryServer({ threadStatus: 'idle' });
+
+    await expect(
+      runCli([
+        'send',
+        'thread-target',
+        'test-only message',
+        '--from-thread',
+        'thread-sender',
+        '--from-endpoint',
+        endpointIdForCanonicalPath(await realpath(server.socketPath)),
+        '--socket',
+        server.socketPath,
+        option,
+        value,
+        '--json',
+      ]),
+    ).rejects.toBeInstanceOf(Error);
+    expect(server.requests).toEqual([]);
+  });
+
   it('rejects a blank target address before connecting', async () => {
     let observed: unknown;
     try {
@@ -447,10 +485,22 @@ describe('CLI machine contract', () => {
   });
 
   it('rejects an unqualified thread id present on two endpoints before delivery', async () => {
-    const first = await createFakeServer({ threadStatus: 'idle', threadId: 'thread-shared' });
-    const second = await createFakeServer({ threadStatus: 'idle', threadId: 'thread-shared' });
-    await runCli(['endpoints', 'add', first.socketPath, '--json']);
+    const first = await createDeliveryServer({
+      threadStatus: 'idle',
+      threadListPages: [['thread-shared']],
+    });
+    const second = await createDeliveryServer({
+      threadStatus: 'idle',
+      threadListPages: [['thread-shared']],
+    });
+    const { stdout: firstAddOutput } = await runCli([
+      'endpoints',
+      'add',
+      first.socketPath,
+      '--json',
+    ]);
     await runCli(['endpoints', 'add', second.socketPath, '--json']);
+    const sourceEndpointId = (JSON.parse(firstAddOutput) as { endpointId: string }).endpointId;
     first.requests.length = 0;
     second.requests.length = 0;
 
@@ -458,10 +508,12 @@ describe('CLI machine contract', () => {
     try {
       await runCli([
         'send',
-        'thread-shared-2',
+        'thread-shared',
         'test-only message',
         '--from-thread',
         'thread-sender',
+        '--from-endpoint',
+        sourceEndpointId,
         '--json',
       ]);
     } catch (error) {
@@ -477,31 +529,34 @@ describe('CLI machine contract', () => {
         'Target thread id is ambiguous across app-server endpoints; pass --socket or use an endpoint-aware address',
     });
     for (const fakeServer of [first, second]) {
-      expect(fakeServer.requests.map((request) => request.method)).toEqual([
-        'initialize',
-        'initialized',
-        'thread/list',
-      ]);
       expect(fakeServer.requests.some((request) => request.method === 'thread/read')).toBe(false);
       expect(fakeServer.requests.some((request) => request.method.startsWith('turn/'))).toBe(false);
     }
+    expect(first.requests.filter((request) => request.method === 'thread/list')).toHaveLength(2);
+    expect(second.requests.filter((request) => request.method === 'thread/list')).toHaveLength(1);
   });
 
   it('finds an ambiguous duplicate beyond the first 500 endpoint sessions', async () => {
     const targetThreadId = 'thread-deep-duplicate';
-    const first = await createFakeServer({
+    const first = await createDeliveryServer({
       threadStatus: 'idle',
       threadListPages: [[targetThreadId]],
     });
     const hiddenPages = Array.from({ length: 5 }, (_, page) =>
       Array.from({ length: 100 }, (_, index) => `thread-filler-${page}-${index}`),
     );
-    const second = await createFakeServer({
+    const second = await createDeliveryServer({
       threadStatus: 'idle',
       threadListPages: [...hiddenPages, [targetThreadId]],
     });
-    await runCli(['endpoints', 'add', first.socketPath, '--json']);
+    const { stdout: firstAddOutput } = await runCli([
+      'endpoints',
+      'add',
+      first.socketPath,
+      '--json',
+    ]);
     await runCli(['endpoints', 'add', second.socketPath, '--json']);
+    const sourceEndpointId = (JSON.parse(firstAddOutput) as { endpointId: string }).endpointId;
     first.requests.length = 0;
     second.requests.length = 0;
 
@@ -513,6 +568,8 @@ describe('CLI machine contract', () => {
         'test-only message',
         '--from-thread',
         'thread-sender',
+        '--from-endpoint',
+        sourceEndpointId,
         '--json',
       ]);
     } catch (error) {
@@ -534,8 +591,9 @@ describe('CLI machine contract', () => {
 
   it('rejects a bare target when bounded membership scanning cannot prove absence', async () => {
     const pages = Array.from({ length: 101 }, (_, index) => [`thread-page-${index}`]);
-    const server = await createFakeServer({ threadStatus: 'idle', threadListPages: pages });
-    await runCli(['endpoints', 'add', server.socketPath, '--json']);
+    const server = await createDeliveryServer({ threadStatus: 'idle', threadListPages: pages });
+    const { stdout: addOutput } = await runCli(['endpoints', 'add', server.socketPath, '--json']);
+    const sourceEndpointId = (JSON.parse(addOutput) as { endpointId: string }).endpointId;
     server.requests.length = 0;
 
     let observed: unknown;
@@ -546,6 +604,8 @@ describe('CLI machine contract', () => {
         'test-only message',
         '--from-thread',
         'thread-sender',
+        '--from-endpoint',
+        sourceEndpointId,
         '--json',
       ]);
     } catch (error) {
@@ -558,13 +618,13 @@ describe('CLI machine contract', () => {
       message:
         'Cannot establish target thread uniqueness across reachable app-server endpoints; use an endpoint-aware address or pass --socket',
     });
-    expect(server.requests.filter((request) => request.method === 'thread/list')).toHaveLength(100);
+    expect(server.requests.filter((request) => request.method === 'thread/list')).toHaveLength(101);
     expect(server.requests.some((request) => request.method === 'thread/read')).toBe(false);
     expect(server.requests.some((request) => request.method.startsWith('turn/'))).toBe(false);
   });
 
   it('delivers an endpoint-aware address through its registered fake endpoint', async () => {
-    const server = await createFakeServer({ threadStatus: 'idle' });
+    const server = await createDeliveryServer({ threadStatus: 'idle' });
     const { stdout: addOutput } = await runCli(['endpoints', 'add', server.socketPath, '--json']);
     const endpointId = (JSON.parse(addOutput) as { endpointId: string }).endpointId;
     server.requests.length = 0;
@@ -575,77 +635,101 @@ describe('CLI machine contract', () => {
       'test-only message',
       '--from-thread',
       'thread-sender',
+      '--from-endpoint',
+      endpointId,
       '--json',
     ]);
 
     expect(stderr).toBe('');
     expect(JSON.parse(stdout)).toMatchObject({
-      type: 'message-accepted',
+      type: 'message-delivery',
+      version: 2,
+      status: 'delivered',
       targetThreadId: 'thread-target',
       acceptedBy: 'turn/start',
     });
-    expect(server.requests.map((request) => request.method)).toEqual([
-      'initialize',
-      'initialized',
-      'thread/read',
-      'turn/start',
-    ]);
+    expect(server.requests.filter((request) => request.method === 'thread/list')).toHaveLength(1);
+    expect(server.requests.filter((request) => request.method === 'thread/read')).toHaveLength(1);
+    expect(server.requests.filter((request) => request.method === 'turn/start')).toHaveLength(1);
   });
 
   it('resolves one unqualified thread id across registered fake endpoints', async () => {
-    const server = await createFakeServer({ threadStatus: 'idle', threadId: 'thread-unique' });
-    await runCli(['endpoints', 'add', server.socketPath, '--json']);
+    const server = await createDeliveryServer({ threadStatus: 'idle', threadId: 'thread-unique' });
+    const { stdout: addOutput } = await runCli(['endpoints', 'add', server.socketPath, '--json']);
+    const sourceEndpointId = (JSON.parse(addOutput) as { endpointId: string }).endpointId;
     server.requests.length = 0;
 
     const { stdout } = await runCli([
       'send',
-      'thread-unique-2',
+      'thread-unique-3',
       'test-only message',
       '--from-thread',
       'thread-sender',
+      '--from-endpoint',
+      sourceEndpointId,
       '--json',
     ]);
 
     expect(JSON.parse(stdout)).toMatchObject({
-      type: 'message-accepted',
-      targetThreadId: 'thread-unique-2',
+      type: 'message-delivery',
+      version: 2,
+      status: 'delivered',
+      targetThreadId: 'thread-unique-3',
       acceptedBy: 'turn/start',
     });
-    expect(server.requests.filter((request) => request.method === 'thread/list')).toHaveLength(1);
+    expect(server.requests.filter((request) => request.method === 'thread/list')).toHaveLength(2);
     expect(server.requests.filter((request) => request.method === 'turn/start')).toHaveLength(1);
   });
 
-  it('emits a redacted delivery acknowledgment with sender and reply context', async () => {
-    const server = await createFakeServer({ threadStatus: 'active' });
+  it.each(['--json', '--ndjson'])(
+    'emits a redacted delivery acknowledgment with sender and reply context for %s',
+    async (mode) => {
+      const server = await createDeliveryServer({ threadStatus: 'active' });
+      const sourceEndpointId = endpointIdForCanonicalPath(await realpath(server.socketPath));
 
-    const { stdout, stderr } = await runCli([
-      'send',
-      'thread-target',
-      'private test message',
-      '--from-thread',
-      'thread-sender',
-      '--from-project',
-      'source-project',
-      '--socket',
-      server.socketPath,
-      '--json',
-    ]);
+      const { stdout, stderr } = await runCli([
+        'send',
+        'thread-target',
+        'private test message',
+        '--from-thread',
+        'thread-sender',
+        '--from-endpoint',
+        sourceEndpointId,
+        '--from-project',
+        'source-project',
+        '--socket',
+        server.socketPath,
+        mode,
+      ]);
 
-    expect(stderr).toBe('');
-    expect(JSON.parse(stdout)).toMatchObject({
-      type: 'message-accepted',
-      version: 1,
-      targetThreadId: 'thread-target',
-      acceptedBy: 'turn/steer',
-      replyTo: { scheme: 'codex-thread', threadId: 'thread-sender' },
-      sender: { threadId: 'thread-sender', project: { name: 'source-project' } },
-    });
-    expect(stdout).not.toContain('private test message');
-    expect(stdout).not.toContain(server.socketPath);
-  });
+      expect(stderr).toBe('');
+      expect(JSON.parse(stdout)).toMatchObject({
+        type: 'message-delivery',
+        version: 2,
+        status: 'delivered',
+        targetThreadId: 'thread-target',
+        acceptedBy: 'turn/steer',
+        replyTo: {
+          scheme: 'codex-thread',
+          endpointId: sourceEndpointId,
+          threadId: 'thread-sender',
+        },
+        sender: {
+          threadId: 'thread-sender',
+          address: { endpointId: sourceEndpointId },
+          project: { name: 'source-project' },
+        },
+      });
+      expect(stdout).not.toContain('private test message');
+      expect(stdout).not.toContain(server.socketPath);
+    },
+  );
 
   it('derives the sender and reply address from CODEX_THREAD_ID', async () => {
-    const server = await createFakeServer({ threadStatus: 'idle' });
+    const server = await createFakeServer({
+      threadStatus: 'idle',
+      additionalThreadIds: ['thread-from-environment'],
+    });
     const environment = isolatedEnvironment({ CODEX_THREAD_ID: 'thread-from-environment' });
 
     const { stdout, stderr } = await runCli(
@@ -658,6 +742,221 @@ describe('CLI machine contract', () => {
       replyTo: { threadId: 'thread-from-environment' },
       sender: { threadId: 'thread-from-environment' },
     });
+  });
+
+  it('deduplicates a caller-supplied message id across CLI invocations', async () => {
+    const server = await createDeliveryServer({ threadStatus: 'idle' });
+    const sourceEndpointId = endpointIdForCanonicalPath(await realpath(server.socketPath));
+    const stableMessageId = '22222222-2222-4222-8222-222222222222';
+    const arguments_ = [
+      'send',
+      'thread-target',
+      'test-only idempotent message',
+      '--from-thread',
+      'thread-sender',
+      '--from-endpoint',
+      sourceEndpointId,
+      '--message-id',
+      stableMessageId,
+      '--socket',
+      server.socketPath,
+      '--json',
+    ];
+
+    const first = JSON.parse((await runCli(arguments_)).stdout) as Record<string, unknown>;
+    const firstTurnCount = server.requests.filter(
+      (request) => request.method === 'turn/start',
+    ).length;
+    const duplicate = JSON.parse((await runCli(arguments_)).stdout) as Record<string, unknown>;
+
+    expect(first).toMatchObject({
+      status: 'delivered',
+      messageId: stableMessageId,
+      attempt: 1,
+    });
+    expect(duplicate).toMatchObject({
+      status: first.status,
+      messageId: first.messageId,
+      sentAt: first.sentAt,
+      expiresAt: first.expiresAt,
+      attempt: first.attempt,
+      acceptedBy: first.acceptedBy,
+      turnId: first.turnId,
+    });
+    expect(server.requests.filter((request) => request.method === 'turn/start')).toHaveLength(
+      firstTurnCount,
+    );
+  });
+
+  it('rejects conflicting caller-supplied message ids before app-server access', async () => {
+    const server = await createDeliveryServer({ threadStatus: 'idle' });
+    const sourceEndpointId = endpointIdForCanonicalPath(await realpath(server.socketPath));
+    const stableMessageId = '44444444-4444-4444-8444-444444444444';
+    const arguments_ = [
+      'send',
+      'thread-target',
+      'test-only immutable message',
+      '--from-thread',
+      'thread-sender',
+      '--from-endpoint',
+      sourceEndpointId,
+      '--message-id',
+      stableMessageId,
+      '--socket',
+      server.socketPath,
+      '--json',
+    ];
+    await runCli(arguments_);
+    server.requests.length = 0;
+
+    const changedText = [...arguments_];
+    changedText[2] = 'changed immutable message';
+    const changedSource = replaceFlag(arguments_, '--from-endpoint', 'ep_abcdefghijklmnopqrstuv');
+    const changedTarget = [...arguments_];
+    changedTarget[1] = 'ep_abcdefghijklmnopqrstuv:thread-target';
+    const conflicts = [
+      changedText,
+      changedSource,
+      changedTarget,
+      [...arguments_, '--ttl-ms', '1000'],
+      [...arguments_, '--correlation-id', 'changed-correlation'],
+    ];
+
+    for (const conflict of conflicts) {
+      const failure = await rejectedCli(conflict);
+      expect(failure.stdout).toBe('');
+      expect(failure.stderr).toContain('different delivery request');
+      expect(server.requests).toEqual([]);
+    }
+  });
+
+  it('returns unknown with nonzero status and retries it only with explicit authority', async () => {
+    const server = await createDeliveryServer({
+      threadStatus: 'idle',
+      scriptedResponses: { 'turn/start': ['drop', 'success'] },
+    });
+    const sourceEndpointId = endpointIdForCanonicalPath(await realpath(server.socketPath));
+    const stableMessageId = '33333333-3333-4333-8333-333333333333';
+    const arguments_ = [
+      'send',
+      'thread-target',
+      'test-only ambiguous message',
+      '--from-thread',
+      'thread-sender',
+      '--from-endpoint',
+      sourceEndpointId,
+      '--message-id',
+      stableMessageId,
+      '--socket',
+      server.socketPath,
+      '--json',
+    ];
+
+    const first = await rejectedCli(arguments_);
+    const firstTurnCount = server.requests.filter(
+      (request) => request.method === 'turn/start',
+    ).length;
+    const duplicate = await rejectedCli(arguments_);
+    const retried = JSON.parse((await runCli([...arguments_, '--retry-unknown'])).stdout) as Record<
+      string,
+      unknown
+    >;
+
+    expect(JSON.parse(first.stdout)).toMatchObject({
+      status: 'unknown',
+      reason: 'ambiguous',
+      attempt: 1,
+    });
+    expect(JSON.parse(duplicate.stdout)).toMatchObject({
+      status: 'unknown',
+      messageId: stableMessageId,
+      sentAt: (JSON.parse(first.stdout) as { sentAt: string }).sentAt,
+      expiresAt: (JSON.parse(first.stdout) as { expiresAt: string }).expiresAt,
+      attempt: 1,
+    });
+    expect(first.stderr).toBe('');
+    expect(server.requests.filter((request) => request.method === 'turn/start')).toHaveLength(
+      firstTurnCount + 1,
+    );
+    expect(retried).toMatchObject({ status: 'delivered', attempt: 2 });
+  });
+
+  it('returns a redacted rejected result with nonzero status before any turn request', async () => {
+    const server = await createDeliveryServer({ threadStatus: 'systemError' });
+    const sourceEndpointId = endpointIdForCanonicalPath(await realpath(server.socketPath));
+
+    const failure = await rejectedCli([
+      'send',
+      'thread-target',
+      'test-only rejected message',
+      '--from-thread',
+      'thread-sender',
+      '--from-endpoint',
+      sourceEndpointId,
+      '--socket',
+      server.socketPath,
+      '--json',
+    ]);
+
+    expect(JSON.parse(failure.stdout)).toMatchObject({
+      type: 'message-delivery',
+      version: 2,
+      status: 'rejected',
+      reason: 'refused',
+    });
+    expect(failure.stderr).toBe('');
+    expect(server.requests.some((request) => request.method.startsWith('turn/'))).toBe(false);
+    expect(failure.stdout).not.toContain('test-only rejected message');
+    expect(failure.stdout).not.toContain(server.socketPath);
+  });
+
+  it('carries the independent source endpoint in a cross-endpoint v2 reply address', async () => {
+    const source = await createFakeServer({
+      threadStatus: 'idle',
+      threadListPages: [['thread-sender']],
+    });
+    const target = await createFakeServer({ threadStatus: 'idle' });
+    const { stdout: sourceAddOutput } = await runCli([
+      'endpoints',
+      'add',
+      source.socketPath,
+      '--json',
+    ]);
+    const { stdout: targetAddOutput } = await runCli([
+      'endpoints',
+      'add',
+      target.socketPath,
+      '--json',
+    ]);
+    const sourceEndpointId = (JSON.parse(sourceAddOutput) as { endpointId: string }).endpointId;
+    const targetEndpointId = (JSON.parse(targetAddOutput) as { endpointId: string }).endpointId;
+    source.requests.length = 0;
+    target.requests.length = 0;
+
+    const { stdout } = await runCli([
+      'send',
+      `${targetEndpointId}:thread-target`,
+      'test-only cross-endpoint message',
+      '--from-thread',
+      'thread-sender',
+      '--from-endpoint',
+      sourceEndpointId,
+      '--json',
+    ]);
+
+    expect(JSON.parse(stdout)).toMatchObject({
+      status: 'delivered',
+      replyTo: { endpointId: sourceEndpointId, threadId: 'thread-sender' },
+      target: { endpointId: targetEndpointId, threadId: 'thread-target' },
+    });
+    const envelope = envelopeFromTurnRequest(target);
+    expect(envelope.replyTo).toEqual({
+      scheme: 'codex-thread',
+      endpointId: sourceEndpointId,
+      threadId: 'thread-sender',
+    });
+    expect(envelope.target.endpointId).toBe(targetEndpointId);
+    expect(source.requests.some((request) => request.method.startsWith('turn/'))).toBe(false);
   });
 });
 
@@ -683,6 +982,12 @@ async function createFakeServer(
   return server;
 }
 
+function createDeliveryServer(
+  options: Parameters<typeof startFakeAppServer>[0],
+): Promise<FakeAppServer> {
+  return createFakeServer({ ...options, additionalThreadIds: ['thread-sender'] });
+}
+
 function expectOnlyDiscoveryRequests(): void {
   const allowedMethods = new Set(['initialize', 'initialized', 'thread/list']);
   for (const server of servers) {
@@ -695,4 +1000,40 @@ function runCli(arguments_: string[], environment: NodeJS.ProcessEnv = isolatedE
   return execFileAsync(process.execPath, [cliPath.pathname, ...arguments_], {
     env: environment,
   });
+}
+
+function replaceFlag(arguments_: readonly string[], flag: string, value: string): string[] {
+  const result = [...arguments_];
+  const index = result.indexOf(flag);
+  if (index === -1) {
+    return [...result, flag, value];
+  }
+  result[index + 1] = value;
+  return result;
+}
+
+async function rejectedCli(arguments_: string[]): Promise<{ stdout: string; stderr: string }> {
+  try {
+    await runCli(arguments_);
+  } catch (error) {
+    const failure = error as Error & {
+      readonly code?: number;
+      readonly stdout?: string;
+      readonly stderr?: string;
+    };
+    expect(failure.code).toBe(1);
+    return { stdout: failure.stdout ?? '', stderr: failure.stderr ?? '' };
+  }
+  throw new Error('Expected CLI invocation to fail');
+}
+
+function envelopeFromTurnRequest(server: FakeAppServer) {
+  const request = server.requests.find((candidate) => candidate.method.startsWith('turn/'));
+  const params = request?.params as
+    { readonly input?: readonly { readonly text?: string }[] } | undefined;
+  const serialized = params?.input?.[0]?.text;
+  if (serialized === undefined) {
+    throw new Error('Fake target did not receive a serialized envelope');
+  }
+  return intercomEnvelopeV2Schema.parse(JSON.parse(serialized.slice(serialized.indexOf('\n') + 1)));
 }

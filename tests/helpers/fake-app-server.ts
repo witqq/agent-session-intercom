@@ -24,6 +24,7 @@ export interface FakeAppServerOptions {
   readonly includeActiveTurn?: boolean;
   readonly threadPageCount?: number;
   readonly protocolErrorMethod?: string;
+  readonly invalidResultMethod?: string;
   readonly responseDelayMs?: number;
   readonly threadId?: string;
   readonly threadListPages?: readonly (readonly string[])[];
@@ -32,6 +33,10 @@ export interface FakeAppServerOptions {
   readonly initializeGate?: Promise<void>;
   readonly onRequest?: (request: RecordedRequest) => void;
   readonly onConnectionChange?: (change: 1 | -1) => void;
+  readonly additionalThreadIds?: readonly string[];
+  readonly scriptedResponses?: Readonly<
+    Record<string, readonly ('success' | 'drop' | { readonly errorCode: number })[]>
+  >;
 }
 
 export async function startFakeAppServer(options: FakeAppServerOptions): Promise<FakeAppServer> {
@@ -41,6 +46,7 @@ export async function startFakeAppServer(options: FakeAppServerOptions): Promise
   const webSocketServer = new WebSocketServer({ noServer: true, perMessageDeflate: false });
   const requests: RecordedRequest[] = [];
   let threadListCallCount = 0;
+  const methodCallCounts = new Map<string, number>();
 
   httpServer.on('upgrade', (request, socket, head) => {
     webSocketServer.handleUpgrade(request, socket, head, (webSocket) => {
@@ -65,13 +71,29 @@ export async function startFakeAppServer(options: FakeAppServerOptions): Promise
       if (request.method === 'thread/list') {
         threadListCallCount += 1;
       }
+      const methodCallCount = methodCallCounts.get(request.method) ?? 0;
+      methodCallCounts.set(request.method, methodCallCount + 1);
       if (request.method === 'initialize' && options.initializeGate !== undefined) {
         await options.initializeGate;
       }
-      const result = responseFor(request, options, threadListCallCount);
+      const behavior = options.scriptedResponses?.[request.method]?.[methodCallCount] ?? 'success';
+      if (behavior === 'drop') {
+        socket.terminate();
+        return;
+      }
+      const result =
+        request.method === options.invalidResultMethod
+          ? { invalid: 'test-only malformed result' }
+          : responseFor(request, options, threadListCallCount);
       const sendResponse = (): void => {
         if (socket.readyState === 1) {
-          socket.send(JSON.stringify({ id: request.id, result }));
+          socket.send(
+            JSON.stringify(
+              typeof behavior === 'object'
+                ? { id: request.id, error: { code: behavior.errorCode, message: 'fake error' } }
+                : { id: request.id, result },
+            ),
+          );
         }
       };
       if (options.responseDelayMs === undefined) {
@@ -127,6 +149,10 @@ function responseFor(
                 ? `thread-target-${threadListCallCount}`
                 : `${options.threadId}-${threadListCallCount}`,
           },
+          ...(options.additionalThreadIds ?? []).map((id) => ({
+            ...threadFixture(options, false),
+            id,
+          })),
         ],
         nextCursor:
           threadListCallCount < (options.threadPageCount ?? 1)
@@ -164,7 +190,13 @@ function configuredThreadListPage(
     throw new Error(`Unexpected fake thread/list cursor: ${String(cursor)}`);
   }
   return {
-    data: ids.map((id) => ({ ...threadFixture(options, false), id })),
+    data: [
+      ...ids.map((id) => ({ ...threadFixture(options, false), id })),
+      ...(pageIndex === 0 ? (options.additionalThreadIds ?? []) : []).map((id) => ({
+        ...threadFixture(options, false),
+        id,
+      })),
+    ],
     nextCursor: pageIndex + 1 < pages.length ? `cursor-${pageIndex + 1}` : null,
   };
 }

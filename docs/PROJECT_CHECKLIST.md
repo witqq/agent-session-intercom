@@ -20,6 +20,11 @@
 
 - [ ] Active delivery supplies the observed `expectedTurnId`; idle/not-loaded delivery does not steer.
 - [ ] Every message contains sender metadata and a reply address.
+- [ ] Every v2 sender/reply address contains the independently resolved source endpoint and thread.
+- [ ] Delivery returns only delivered/rejected/unknown; only delivered exits zero.
+- [ ] Message-id reuse deduplicates identical requests and rejects changed immutable request material.
+- [ ] Unknown delivery is never retried without explicit authority, and TTL anchors are never extended.
+- [ ] Automatic retries are bounded and limited to overload or proven pre-acceptance failures.
 - [ ] Ambiguous addressing, inconsistent thread state, and protocol errors fail explicitly.
 - [ ] Multi-endpoint discovery reports healthy and stale candidates independently and never emits raw
       socket paths.

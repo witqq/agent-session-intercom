@@ -68,6 +68,26 @@ describe('agent environment', () => {
     });
   });
 
+  it('validates the optional canonical source endpoint independently from the target socket', () => {
+    const sourceEndpointId = 'ep_1234567890123456789012';
+    expect(
+      loadEnvironment({
+        CODEX_HOME: '/isolated-codex-home',
+        CODEX_APP_SERVER_SOCKET: '/test-owned/target.sock',
+        AGENT_SESSION_INTERCOM_SOURCE_ENDPOINT: sourceEndpointId,
+      }),
+    ).toMatchObject({
+      socketPath: '/test-owned/target.sock',
+      sourceEndpointId,
+    });
+    expect(() =>
+      loadEnvironment({
+        CODEX_HOME: '/isolated-codex-home',
+        AGENT_SESSION_INTERCOM_SOURCE_ENDPOINT: 'invalid',
+      }),
+    ).toThrow('Source endpoint id is invalid');
+  });
+
   it.each([
     ['AGENT_SESSION_INTERCOM_DISCOVERY_TIMEOUT_MS', '0'],
     ['AGENT_SESSION_INTERCOM_DISCOVERY_TIMEOUT_MS', '1.5'],

@@ -86,11 +86,11 @@ export async function resolveTarget(options: ResolveTargetOptions): Promise<Reso
   };
 }
 
-type EndpointMembership =
+export type EndpointMembership =
   | { readonly endpointId: string; readonly status: 'unreachable' }
   | ({ readonly endpointId: string } & ThreadMembershipResult);
 
-async function inspectThreadMembership(
+export async function inspectThreadMembership(
   candidates: readonly EndpointCandidate[],
   threadId: string,
   environment: EnvironmentConfig,

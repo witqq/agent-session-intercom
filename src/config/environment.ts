@@ -1,5 +1,6 @@
 import { homedir } from 'node:os';
 import { basename, join } from 'node:path';
+import { validateEndpointId } from '../domain/endpoints.js';
 import {
   validateNonBlankString,
   validatePositiveSafeInteger,
@@ -18,6 +19,7 @@ export interface EnvironmentConfig {
   readonly discoveryTimeoutMs: number;
   readonly discoveryConcurrency: number;
   readonly senderThreadId?: string;
+  readonly sourceEndpointId?: string;
 }
 
 export const MAX_DISCOVERY_CONCURRENCY = 16;
@@ -55,6 +57,7 @@ export function loadEnvironment(
     'AGENT_SESSION_INTERCOM_DISCOVERY_CONCURRENCY',
   );
   const senderThreadId = environment.CODEX_THREAD_ID?.trim();
+  const sourceEndpointId = environment.AGENT_SESSION_INTERCOM_SOURCE_ENDPOINT?.trim();
   const configuredSocketPath = environment.CODEX_APP_SERVER_SOCKET;
   const defaultSocketPath = join(codexHome, 'app-server-control', 'app-server-control.sock');
   const socketPath = validateNonBlankString(
@@ -76,5 +79,8 @@ export function loadEnvironment(
     ...(senderThreadId === undefined || senderThreadId.length === 0
       ? {}
       : { senderThreadId: validateThreadId(senderThreadId, 'CODEX_THREAD_ID') }),
+    ...(sourceEndpointId === undefined || sourceEndpointId.length === 0
+      ? {}
+      : { sourceEndpointId: validateEndpointId(sourceEndpointId, 'Source endpoint id') }),
   };
 }

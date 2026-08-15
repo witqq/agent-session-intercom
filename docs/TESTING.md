@@ -2,7 +2,8 @@
 
 ## Test tiers
 
-- `unit`: envelope, endpoint identity, bounded discovery, environment, and client-option validation.
+- `unit`: envelope versions, delivery digest/retry policy, endpoint identity, bounded discovery,
+  environment, and client-option validation.
 - `integration`: the real WebSocket-over-Unix client against isolated in-process fake app-servers, plus
   private registry filesystem and concurrent-writer behavior.
 - `live`: opt-in, read-only smoke against the already-running local app-server.
@@ -46,7 +47,11 @@ the actual peak connection count without sleeps. Duplicate-thread tests require 
 `thread/read` or a turn, including a duplicate placed after 500 summaries, while composite and unique
 targets prove valid routing still delivers to a fake. Full-registry integration proves explicit list/send
 remain usable and visibly report non-persistence. Human-output cases distinguish mixed and all-unreachable
-discovery from a genuinely empty successful result. Delivery tests assert that an active target was steered
-and a not-loaded target was resumed before a new turn. The fake also injects a malformed WebSocket frame to
-prove that a connected transport failure rejects the pending operation instead of becoming an uncaught
-process error.
+discovery from a genuinely empty successful result. Reliable-delivery tests inject clocks, overload,
+dropped acknowledgments, and response gates to distinguish delivered/rejected/unknown, dedupe, TTL,
+explicit unknown retry, and concurrent owner/contender results. Cross-endpoint fixtures inspect the v2
+reply address. They also distinguish a safely retryable lost pre-turn response from an uncertain invalid
+turn acknowledgment, and assert failed initialize attempts leave no open fake-server connection. Migration
+tests inspect schema-v1 endpoint preservation, complete schema-v2 endpoint/thread receipt addresses,
+permissions, and referenced-endpoint removal. The fake also injects a malformed WebSocket frame to prove a
+connected transport failure becomes a typed phase-aware error instead of an uncaught process error.

@@ -208,7 +208,7 @@ describe('existing Codex app-server transport', () => {
     const client = new AppServerClient({ socketPath: server.socketPath });
     await client.connect();
 
-    await expect(listThreads(client)).rejects.toThrow('Codex app-server transport error');
+    await expect(listThreads(client)).rejects.toThrow('thread/list failed during post-dispatch');
     await client.close();
   });
 

@@ -63,6 +63,8 @@ endpoint was not persisted.
 ```bash
 agent-session-intercom send <target-thread-id> "Please review the report." \
   --from-project <sender-project> \
+  --message-id <uuid> \
+  --ttl-ms 300000 \
   --json
 ```
 
@@ -74,51 +76,80 @@ Bare-id resolution paginates each reachable endpoint to establish membership bey
 500-session display limit. If pagination fails, cycles, or reaches its safety ceiling before absence can be
 proved, the command rejects and requires a composite address or explicit socket instead of guessing.
 
-Inside Codex, the CLI reads the sender and reply address from `CODEX_THREAD_ID`. Non-Codex callers must
-pass `--from-thread <sender-thread-id>`; the option also provides an explicit override. The target receives
-a versioned JSON envelope containing the message id and time, sender identity and project, reply address,
-and message text. An active target uses `turn/steer` with its exact active turn id. An idle target uses
-`turn/start`; a not-loaded target is resumed through app-server before `turn/start`.
+Inside Codex, the CLI reads the sender thread from `CODEX_THREAD_ID` and proves that it exists on exactly
+one reachable source endpoint. When the same thread id exists on multiple endpoints, select the source with
+`--from-endpoint <endpoint-id>` or `AGENT_SESSION_INTERCOM_SOURCE_ENDPOINT`. A caller that supplies
+`--from-thread` must also supply `--from-endpoint`; the target connection never silently becomes the source
+address.
+
+The reliable send path creates envelope version 2 and returns exactly `delivered`, `rejected`, or `unknown`.
+`delivered` means the app-server acknowledged `turn/start` or `turn/steer`, not that the agent finished the
+work. `unknown` means a turn request may have reached app-server but its acknowledgment was lost. Only
+`delivered` exits zero. Supply a stable `--message-id` to deduplicate retries; the same id with changed text,
+source, target, TTL, sender metadata, or correlation id is rejected. An unknown record is not sent again
+unless the caller adds `--retry-unknown`. `--retry-count`, `--retry-delay-ms`, `--retry-backoff`, and
+`--retry-jitter` bound automatic retry of overload and other failures known to occur before acceptance.
+`--ttl-ms` is anchored to the first attempt and is not extended by duplicates or retries.
 
 ### Envelope schema
 
-The model-visible input begins with `[agent-session-intercom/v1]`, followed by JSON with this shape:
+The reliable CLI model-visible input begins with `[agent-session-intercom/v2]`, followed by JSON with this
+shape:
 
 ```json
 {
   "protocol": "agent-session-intercom",
-  "version": 1,
+  "version": 2,
   "messageId": "16e66e8a-008c-4f09-86d7-dcaef30c7d36",
   "sentAt": "2026-08-14T17:30:00.000Z",
+  "expiresAt": "2026-08-14T17:35:00.000Z",
+  "correlationId": "optional-caller-correlation",
   "sender": {
     "kind": "codex-agent",
     "threadId": "sender-thread-id",
+    "address": {
+      "scheme": "codex-thread",
+      "endpointId": "ep_1234567890123456789012",
+      "threadId": "sender-thread-id"
+    },
     "project": { "name": "source-project" },
     "label": "optional-agent-label"
   },
   "replyTo": {
     "scheme": "codex-thread",
-    "threadId": "sender-thread-id",
-    "appServer": "local-control"
+    "endpointId": "ep_1234567890123456789012",
+    "threadId": "sender-thread-id"
+  },
+  "target": {
+    "scheme": "codex-thread",
+    "endpointId": "ep_abcdefghijklmnopqrstuv",
+    "threadId": "target-thread-id"
   },
   "content": { "type": "text", "text": "Please review the report." }
 }
 ```
 
-The runtime Zod schema requires a UUID message id, ISO timestamp, non-empty sender thread/project, matching
-explicit reply address, and non-empty text. The socket path is not part of the envelope.
+The runtime schema requires UUID and ISO anchors, canonical endpoint/thread addresses, a reply address that
+exactly matches the sender address, a later expiry, and non-empty metadata/text. Socket paths are never part
+of the envelope. The exported version-1 schema and low-level `sendMessage` API remain available for existing
+callers; reliable delivery uses version 2.
 
 ## Typed API
 
 ```ts
 import {
   AppServerClient,
+  classifyAppServerDispatchError,
   collectEndpointCandidates,
   discoverSessions,
+  deliverReliably,
+  dispatchSerializedMessage,
   listThreads,
   loadEnvironment,
   LocalStateStore,
+  resolveSource,
   resolveTarget,
+  serializeEnvelopeV2,
   sendMessage,
 } from 'agent-session-intercom';
 
@@ -147,11 +178,49 @@ const target = await resolveTarget({
   environment,
   store,
 });
+if (environment.senderThreadId === undefined) throw new Error('No Codex sender thread');
+const source = await resolveSource({
+  sourceThreadId: environment.senderThreadId,
+  allowEndpointInference: true,
+  environment,
+  store,
+});
+
+const delivery = await deliverReliably({
+  store,
+  classifyDispatchError: classifyAppServerDispatchError,
+  sender: {
+    kind: 'codex-agent',
+    threadId: environment.senderThreadId,
+    address: source,
+    project: { name: environment.defaultProjectName },
+  },
+  target: {
+    scheme: 'codex-thread',
+    endpointId: target.endpoint.endpointId,
+    threadId: target.threadId,
+  },
+  text: 'Ping',
+  ttlMs: 300_000,
+  dispatch: async (envelope) => {
+    const targetClient = new AppServerClient({ socketPath: target.endpoint.socketPath });
+    await targetClient.connect();
+    try {
+      return await dispatchSerializedMessage(
+        targetClient,
+        target.threadId,
+        serializeEnvelopeV2(envelope),
+      );
+    } finally {
+      await targetClient.close();
+    }
+  },
+});
 ```
 
-The low-level `listThreads` and `sendMessage` API remains available for callers that already selected one
-connection. Multi-endpoint callers use `collectEndpointCandidates`, `discoverSessions`, and `resolveTarget`;
-the resolver rejects ambiguous bare thread ids before `sendMessage` is called.
+The low-level version-1 `sendMessage` API remains available for compatible callers that already selected a
+connection. New callers should use `deliverReliably`; its state contains hashes, canonical endpoint/thread
+addresses, timestamps, status, and safe acceptance metadata, never message text.
 
 ## Machine output and errors
 
@@ -159,10 +228,10 @@ the resolver rejects ambiguous bare thread ids before `sendMessage` is called.
 and errors go to stderr, and a failed command exits nonzero. Raw WebSocket frames, credentials, transcript
 bodies, and absolute home paths are not emitted by default.
 
-| Exit code | Meaning                                                                                                                     |
-| --------- | --------------------------------------------------------------------------------------------------------------------------- |
-| `0`       | The requested list or delivery was accepted and its result was emitted.                                                     |
-| `1`       | Validation, connection, protocol, target-state, or delivery acknowledgment failed. A structured error is written to stderr. |
+| Exit code | Meaning                                                                                                                   |
+| --------- | ------------------------------------------------------------------------------------------------------------------------- |
+| `0`       | Listing succeeded, or delivery status is `delivered`.                                                                     |
+| `1`       | Delivery status is `rejected`/`unknown`, or validation/connection failed. Delivery results use stdout; errors use stderr. |
 
 ## Troubleshooting
 

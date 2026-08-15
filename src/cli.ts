@@ -2,6 +2,7 @@
 
 import { Command, CommanderError, Option } from 'commander';
 import { AppServerClient } from './app-server/client.js';
+import { classifyAppServerDispatchError } from './app-server/delivery-errors.js';
 import { validateThreadListLimit } from './app-server/threads.js';
 import { loadEnvironment } from './config/environment.js';
 import {
@@ -15,10 +16,29 @@ import {
   toRegisteredEndpoint,
   type EndpointRegistrationStatus,
 } from './core/register-endpoint.js';
-import { sendMessage } from './core/send-message.js';
+import { deliverReliably } from './core/reliable-delivery.js';
+import { resolveSource } from './core/resolve-source.js';
+import { dispatchSerializedMessage } from './core/send-message.js';
 import { resolveTarget } from './core/resolve-target.js';
-import { createEndpointCandidate, validateEndpointId } from './domain/endpoints.js';
-import { validateNonBlankString } from './domain/primitives.js';
+import {
+  assertMatchingDeliveryRequestDigest,
+  deliveryRequestDigest,
+  MAX_TTL_MS,
+  normalizeDeliveryRequest,
+  validateMessageId,
+  validateRetryPolicy,
+} from './domain/delivery.js';
+import { serializeEnvelopeV2 } from './domain/envelope.js';
+import {
+  createEndpointCandidate,
+  parseSessionAddress,
+  validateEndpointId,
+} from './domain/endpoints.js';
+import {
+  nonBlankTextSchema,
+  validateNonBlankString,
+  validatePositiveSafeInteger,
+} from './domain/primitives.js';
 import { LocalStateStore } from './state/local-state.js';
 
 interface OutputOptions {
@@ -38,8 +58,17 @@ interface SessionsOptions extends OutputOptions, ConnectionOptions {
 
 interface SendOptions extends OutputOptions, ConnectionOptions {
   readonly fromThread?: string;
+  readonly fromEndpoint?: string;
   readonly fromProject?: string;
   readonly fromLabel?: string;
+  readonly messageId?: string;
+  readonly correlationId?: string;
+  readonly ttlMs: string;
+  readonly retryCount: string;
+  readonly retryDelayMs: string;
+  readonly retryBackoff: string;
+  readonly retryJitter: string;
+  readonly retryUnknown?: boolean;
 }
 
 interface EndpointAddOptions extends OutputOptions {
@@ -47,11 +76,6 @@ interface EndpointAddOptions extends OutputOptions {
 }
 
 type EndpointOutputOptions = OutputOptions;
-
-interface ClientOperationResult<T> {
-  readonly value: T;
-  readonly registration?: EndpointRegistrationStatus;
-}
 
 function assertOutputMode(options: OutputOptions): void {
   if (options.json === true && options.ndjson === true) {
@@ -65,34 +89,6 @@ function printValue(value: unknown, options: OutputOptions, human: string): void
     return;
   }
   process.stdout.write(`${human}\n`);
-}
-
-async function withClient<T>(
-  options: ConnectionOptions,
-  environment: ReturnType<typeof loadEnvironment>,
-  operation: (client: AppServerClient) => Promise<T>,
-  registerExplicitSocket = options.socket !== undefined,
-): Promise<ClientOperationResult<T>> {
-  const socketPath = options.socket ?? environment.socketPath;
-  const client = new AppServerClient({
-    socketPath,
-    requestTimeoutMs: environment.requestTimeoutMs,
-  });
-  await client.connect();
-  try {
-    let registration: ClientOperationResult<T>['registration'];
-    if (options.socket !== undefined && registerExplicitSocket) {
-      const candidate = await createEndpointCandidate(options.socket, 'explicit');
-      registration = await registerEndpointIfCapacity(
-        new LocalStateStore(environment.statePath),
-        candidate,
-      );
-    }
-    const value = await operation(client);
-    return { value, ...(registration === undefined ? {} : { registration }) };
-  } finally {
-    await client.close();
-  }
 }
 
 const program = new Command()
@@ -183,14 +179,39 @@ program
   .argument('<target>', 'target thread id or endpoint-aware session address')
   .argument('<message>', 'message text')
   .option('--from-thread <thread-id>', 'override sender thread id and reply address')
+  .option('--from-endpoint <endpoint-id>', 'canonical sender app-server endpoint id')
   .option('--from-project <name>', 'sender project name')
   .option('--from-label <label>', 'human-readable sender label')
+  .option('--message-id <uuid>', 'stable idempotency key')
+  .option('--correlation-id <id>', 'optional caller correlation id')
+  .addOption(new Option('--ttl-ms <milliseconds>', 'delivery lifetime').default('300000'))
+  .addOption(new Option('--retry-count <count>', 'safe automatic retry count').default('2'))
+  .addOption(new Option('--retry-delay-ms <milliseconds>', 'initial retry delay').default('250'))
+  .addOption(new Option('--retry-backoff <factor>', 'retry backoff factor').default('2'))
+  .addOption(new Option('--retry-jitter <ratio>', 'retry jitter from 0 through 1').default('0.2'))
+  .option('--retry-unknown', 'explicitly authorize one retry of an unknown delivery')
   .option('--socket <path>', 'existing Codex app-server Unix socket path')
   .option('--json', 'emit one JSON result')
   .option('--ndjson', 'emit a JSON line')
   .action(async (target: string, message: string, options: SendOptions) => {
     assertOutputMode(options);
     validateNonBlankString(target, 'Target thread id');
+    const validatedMessage = nonBlankTextSchema.parse(message);
+    const messageId = validateMessageId(options.messageId);
+    const ttlMs = validatePositiveSafeInteger(Number(options.ttlMs), '--ttl-ms');
+    if (ttlMs > MAX_TTL_MS) {
+      throw new Error(`--ttl-ms must not exceed ${MAX_TTL_MS}`);
+    }
+    const correlationId =
+      options.correlationId === undefined
+        ? undefined
+        : validateNonBlankString(options.correlationId, '--correlation-id');
+    const retryPolicy = validateRetryPolicy({
+      retryCount: Number(options.retryCount),
+      initialDelayMs: Number(options.retryDelayMs),
+      backoff: Number(options.retryBackoff),
+      jitter: Number(options.retryJitter),
+    });
     const environment = loadEnvironment();
     const senderThreadId = options.fromThread?.trim() || environment.senderThreadId;
     if (senderThreadId === undefined) {
@@ -199,51 +220,123 @@ program
       );
     }
     const store = new LocalStateStore(environment.statePath);
+    const sourceEndpointId = options.fromEndpoint ?? environment.sourceEndpointId;
+    const existingDelivery = await store.getDelivery(messageId);
+    if (existingDelivery !== undefined) {
+      const parsedTarget = parseSessionAddress(target);
+      const explicitTargetEndpoint =
+        options.socket === undefined
+          ? undefined
+          : await createEndpointCandidate(options.socket, 'explicit');
+      const preflightRequest = normalizeDeliveryRequest({
+        sender: {
+          kind: 'codex-agent',
+          threadId: senderThreadId,
+          address: {
+            scheme: 'codex-thread',
+            endpointId: sourceEndpointId ?? existingDelivery.senderEndpointId,
+            threadId: senderThreadId,
+          },
+          project: { name: options.fromProject ?? environment.defaultProjectName },
+          ...(options.fromLabel === undefined ? {} : { label: options.fromLabel }),
+        },
+        target: {
+          scheme: 'codex-thread',
+          endpointId:
+            parsedTarget?.endpointId ??
+            explicitTargetEndpoint?.endpointId ??
+            existingDelivery.targetEndpointId,
+          threadId: parsedTarget?.threadId ?? target,
+        },
+        text: validatedMessage,
+        ttlMs,
+        ...(correlationId === undefined ? {} : { correlationId }),
+      });
+      assertMatchingDeliveryRequestDigest(
+        existingDelivery.requestDigest,
+        deliveryRequestDigest(preflightRequest),
+      );
+    }
+    const sourceAddress = await resolveSource({
+      sourceThreadId: senderThreadId,
+      ...(sourceEndpointId === undefined ? {} : { sourceEndpointId }),
+      allowEndpointInference: options.fromThread === undefined,
+      environment,
+      store,
+      ...(options.socket === undefined ? {} : { explicitSocketPath: options.socket }),
+    });
     const resolvedTarget = await resolveTarget({
       address: target,
       environment,
       store,
       ...(options.socket === undefined ? {} : { explicitSocketPath: options.socket }),
     });
-    const clientResult = await withClient(
-      { socket: resolvedTarget.endpoint.socketPath },
-      environment,
-      (client) =>
-        sendMessage(client, {
-          targetThreadId: resolvedTarget.threadId,
-          text: message,
-          sender: {
-            kind: 'codex-agent',
-            threadId: senderThreadId,
-            project: { name: options.fromProject ?? environment.defaultProjectName },
-            ...(options.fromLabel === undefined ? {} : { label: options.fromLabel }),
-          },
-        }),
-      options.socket !== undefined,
-    );
-    const result = clientResult.value;
+    const senderIdentity = {
+      kind: 'codex-agent' as const,
+      threadId: senderThreadId,
+      address: sourceAddress,
+      project: { name: options.fromProject ?? environment.defaultProjectName },
+      ...(options.fromLabel === undefined ? {} : { label: options.fromLabel }),
+    };
+    let endpointRegistration: EndpointRegistrationStatus | undefined;
+    const result = await deliverReliably({
+      store,
+      sender: senderIdentity,
+      target: {
+        scheme: 'codex-thread',
+        endpointId: resolvedTarget.endpoint.endpointId,
+        threadId: resolvedTarget.threadId,
+      },
+      text: validatedMessage,
+      ttlMs,
+      messageId,
+      ...(correlationId === undefined ? {} : { correlationId }),
+      retryUnknown: options.retryUnknown ?? false,
+      retryPolicy,
+      classifyDispatchError: classifyAppServerDispatchError,
+      dispatch: async (envelope) => {
+        const client = new AppServerClient({
+          socketPath: resolvedTarget.endpoint.socketPath,
+          requestTimeoutMs: environment.requestTimeoutMs,
+        });
+        await client.connect();
+        try {
+          if (options.socket !== undefined && endpointRegistration === undefined) {
+            endpointRegistration = await registerEndpointIfCapacity(store, resolvedTarget.endpoint);
+          }
+          return await dispatchSerializedMessage(
+            client,
+            resolvedTarget.threadId,
+            serializeEnvelopeV2(envelope),
+          );
+        } finally {
+          await client.close();
+        }
+      },
+    });
     const output = {
-      type: 'message-accepted',
-      version: 1,
-      messageId: result.envelope.messageId,
-      targetThreadId: result.targetThreadId,
-      turnId: result.turnId,
-      acceptedBy: result.acceptedBy,
-      replyTo: result.envelope.replyTo,
-      sender: result.envelope.sender,
-      ...(clientResult.registration === undefined
-        ? {}
-        : { endpointRegistration: clientResult.registration }),
+      ...result,
+      sender: senderIdentity,
+      replyTo: sourceAddress,
+      target: {
+        scheme: 'codex-thread' as const,
+        endpointId: resolvedTarget.endpoint.endpointId,
+        threadId: resolvedTarget.threadId,
+      },
+      ...(endpointRegistration === undefined ? {} : { endpointRegistration }),
     };
     printValue(
       output,
       options,
-      `Message ${output.messageId} accepted by ${output.acceptedBy} for ${output.targetThreadId}.${
-        clientResult.registration === 'registry-full'
+      `Message ${output.messageId} ${output.status} after attempt ${output.attempt}.${
+        endpointRegistration === 'registry-full'
           ? ' Endpoint was not persisted because the registry is full.'
           : ''
       }`,
     );
+    if (result.status !== 'delivered') {
+      process.exitCode = 1;
+    }
   });
 
 const endpointsCommand = program

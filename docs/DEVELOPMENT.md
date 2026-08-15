@@ -30,6 +30,8 @@ Production source reads environment variables only in `src/config/environment.ts
 - `CODEX_APP_SERVER_SOCKET`: explicit existing Unix socket path.
 - `CODEX_HOME`: Codex data directory used to derive the default control socket.
 - `CODEX_THREAD_ID`: current Codex thread, used automatically as sender identity and reply address.
+- `AGENT_SESSION_INTERCOM_SOURCE_ENDPOINT`: stable endpoint id for `CODEX_THREAD_ID` when automatic source
+  discovery would be ambiguous.
 - `AGENT_SESSION_INTERCOM_TIMEOUT_MS`: positive JSON-RPC request timeout in milliseconds.
 - `AGENT_SESSION_INTERCOM_DISCOVERY_TIMEOUT_MS`: positive per-endpoint discovery connection/request
   timeout; default `2000`.

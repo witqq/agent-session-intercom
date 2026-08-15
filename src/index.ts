@@ -1,5 +1,11 @@
-export { AppServerClient, type AppServerClientOptions } from './app-server/client.js';
+export {
+  AppServerClient,
+  AppServerRequestError,
+  type AppServerClientOptions,
+  type AppServerRequestPhase,
+} from './app-server/client.js';
 export type { CodexThread } from './app-server/schemas.js';
+export { classifyAppServerDispatchError } from './app-server/delivery-errors.js';
 export { listThreads, readThread, type ListThreadsOptions } from './app-server/threads.js';
 export {
   loadEnvironment,
@@ -19,6 +25,12 @@ export {
   type EndpointDiscoveryResult,
 } from './core/discover-sessions.js';
 export { toRegisteredEndpoint } from './core/register-endpoint.js';
+export {
+  deliverReliably,
+  type ReliableDeliveryOptions,
+  type ReliableDeliveryResult,
+} from './core/reliable-delivery.js';
+export { resolveSource, type ResolveSourceOptions } from './core/resolve-source.js';
 export {
   resolveTarget,
   type ResolvedTarget,
@@ -40,14 +52,47 @@ export {
   type SessionAddress,
 } from './domain/endpoints.js';
 export {
+  deliveryRequestDigest,
+  deliveryRecordSchema,
+  deliveryStatusSchema,
+  MAX_RETRY_BACKOFF,
+  MAX_RETRY_COUNT,
+  MAX_RETRY_DELAY_MS,
+  MAX_TTL_MS,
+  normalizeDeliveryRequest,
+  retryDelayMs,
+  validateMessageId,
+  validateRetryPolicy,
+  type DeliveryErrorClassifier,
+  type DeliveryFailureClassification,
+  type DeliveryLedger,
+  type DeliveryRecord,
+  type DeliveryReservation,
+  type DeliveryRequestInput,
+  type DeliverySettlement,
+  type DeliveryStatus,
+  type NormalizedDeliveryRequest,
+  type ReserveDeliveryInput,
+  type RetryPolicy,
+} from './domain/delivery.js';
+export {
+  agentIdentityV2Schema,
   agentIdentitySchema,
   createEnvelope,
+  createEnvelopeV2,
+  endpointThreadAddressSchema,
   intercomEnvelopeSchema,
+  intercomEnvelopeV2Schema,
   replyAddressSchema,
   serializeEnvelope,
+  serializeEnvelopeV2,
+  type AgentIdentityV2,
   type AgentIdentity,
   type CreateEnvelopeInput,
+  type CreateEnvelopeV2Input,
+  type EndpointThreadAddress,
   type IntercomEnvelope,
+  type IntercomEnvelopeV2,
 } from './domain/envelope.js';
 export {
   nonBlankStringSchema,
@@ -61,10 +106,19 @@ export {
   EndpointRegistryFullError,
   LocalStateStore,
   localStateV1Schema,
+  localStateV2Schema,
   MAX_REGISTERED_ENDPOINTS,
   registeredEndpointSchema,
   type LocalStateStoreOptions,
   type LocalStateV1,
+  type LocalStateV2,
+  type LocalState,
   type RegisteredEndpoint,
 } from './state/local-state.js';
-export { sendMessage, type SendMessageInput, type SendMessageResult } from './core/send-message.js';
+export {
+  dispatchSerializedMessage,
+  sendMessage,
+  type AppServerAcceptance,
+  type SendMessageInput,
+  type SendMessageResult,
+} from './core/send-message.js';
