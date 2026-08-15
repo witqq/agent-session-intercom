@@ -6,7 +6,10 @@ CLI process.
 
 ```bash
 agent-session-intercom sessions --json
+agent-session-intercom who --json
+agent-session-intercom find <alias-or-query> --json
 agent-session-intercom send <target-thread-id> "<message>" --json
+agent-session-intercom reply <original-message-id> "<message>" --json
 agent-session-intercom endpoints add <existing-socket-path> --label <name> --json
 ```
 
@@ -23,6 +26,13 @@ indeterminate scan fail and require the composite address or explicit `--socket`
 and do not broadcast.
 `turn/steer` is selected automatically only when the target has an active turn; idle or not-loaded targets
 receive a new turn through app-server.
+
+Use `contacts add <alias> <endpointId:threadId>` to create a stable case-insensitive alias. `who` combines
+live agents with known aliases; `find` resolves an exact alias first and rejects zero or ambiguous metadata
+matches. Non-alias metadata lookup scans every reachable endpoint independently and fails explicitly if its
+100-page-per-endpoint safety bound cannot prove the result complete. `send` accepts an alias. `reply`
+authorizes the current sender as the original endpoint-plus-thread target, routes through the original
+sender's cataloged endpoint, and correlates the new message without copying the old content.
 
 Use a stable `--message-id <uuid>` when retrying a logical message. `delivered` only means app-server
 accepted it. Do not retry `unknown` automatically: inspect the result and use `--retry-unknown` only when

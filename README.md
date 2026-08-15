@@ -72,6 +72,7 @@ Use the composite `endpointId:threadId` returned by `sessions` to select an endp
 thread id is resolved across reachable candidates when it has one match; duplicate matches fail without
 delivery and require the composite address or an explicit `--socket`. When complete membership scanning has
 no match, the configured single-socket route remains the compatibility fallback.
+An exact contact alias created with `contacts add` takes precedence over thread-id and metadata lookup.
 Bare-id resolution paginates each reachable endpoint to establish membership beyond the ordinary
 500-session display limit. If pagination fails, cycles, or reaches its safety ceiling before absence can be
 proved, the command rejects and requires a composite address or explicit socket instead of guessing.
@@ -90,6 +91,34 @@ source, target, TTL, sender metadata, or correlation id is rejected. An unknown 
 unless the caller adds `--retry-unknown`. `--retry-count`, `--retry-delay-ms`, `--retry-backoff`, and
 `--retry-jitter` bound automatic retry of overload and other failures known to occur before acceptance.
 `--ttl-ms` is anchored to the first attempt and is not extended by duplicates or retries.
+
+## Address book and replies
+
+```bash
+agent-session-intercom who --json
+agent-session-intercom contacts add report-agent <endpoint-id>:<thread-id> --json
+agent-session-intercom find report-agent --json
+agent-session-intercom contacts rename report-agent reports --json
+agent-session-intercom reply <original-message-id> "Received; I am checking it." --json
+agent-session-intercom contacts remove reports --json
+```
+
+Aliases are trimmed, case-normalized, unique, and bound to one canonical endpoint-plus-thread address.
+Changing an alias requires `contacts rename`; adding the same alias for another session or a second alias
+for the same session is rejected. `who` combines bounded live discovery with known contacts and refreshes
+only their project, display label, and last-seen metadata. It never reads transcript bodies. `find` gives an
+exact durable alias precedence without requiring live discovery. Otherwise it searches safe
+alias/project/title/thread metadata only after independently scanning every reachable endpoint to
+completion. That scan is bounded to 100 pages per endpoint; a cursor cycle, protocol failure, or remaining
+page at the bound is an explicit non-success rather than a false `none` or `one`. Complete searches return
+`none`, `one`, or `many`; `none` and `many` exit nonzero instead of guessing.
+
+`reply` looks up the original delivery receipt by message id, verifies that the current sender is the
+original target using both endpoint id and thread id, and routes to the original sender through the private
+endpoint catalog. Use `--from-thread` together with `--from-endpoint` as an explicit validated sender
+override when `CODEX_THREAD_ID` is unavailable. The reply receives a new message id and sets its correlation
+id to the original message id; it never copies the original message body or trusts a socket path from
+message text.
 
 ### Envelope schema
 
@@ -139,8 +168,11 @@ callers; reliable delivery uses version 2.
 ```ts
 import {
   AppServerClient,
+  buildPeerSummaries,
   classifyAppServerDispatchError,
   collectEndpointCandidates,
+  contactObservations,
+  discoverCompleteSessions,
   discoverSessions,
   deliverReliably,
   dispatchSerializedMessage,
@@ -149,6 +181,7 @@ import {
   LocalStateStore,
   resolveSource,
   resolveTarget,
+  scanThreadCatalog,
   serializeEnvelopeV2,
   sendMessage,
 } from 'agent-session-intercom';
@@ -171,6 +204,8 @@ const environment = loadEnvironment();
 const store = new LocalStateStore(environment.statePath);
 const candidates = await collectEndpointCandidates({ environment, store });
 const discovered = await discoverSessions({ candidates, store, limit: 20 });
+await store.refreshContacts(contactObservations(discovered));
+const peers = buildPeerSummaries(discovered, await store.listContacts());
 const firstSession = discovered.flatMap((endpoint) => endpoint.sessions)[0];
 if (firstSession === undefined) throw new Error('No session is reachable');
 const target = await resolveTarget({
@@ -216,11 +251,15 @@ const delivery = await deliverReliably({
     }
   },
 });
+console.log(delivery.status, peers.length);
 ```
 
 The low-level version-1 `sendMessage` API remains available for compatible callers that already selected a
 connection. New callers should use `deliverReliably`; its state contains hashes, canonical endpoint/thread
 addresses, timestamps, status, and safe acceptance metadata, never message text.
+The exported contact schemas, complete-session scanner, peer-summary helpers, state methods, and
+`prepareReplyDelivery` provide the same address-book, completeness, and endpoint-plus-thread authorization
+contracts to typed callers. Durable schema v3 adds contacts without changing v1/v2 delivery behavior.
 
 ## Machine output and errors
 

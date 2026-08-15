@@ -5,6 +5,7 @@ import {
   createEndpointCandidate,
   parseSessionAddress,
   type EndpointCandidate,
+  validateEndpointId,
 } from '../domain/endpoints.js';
 import { validateThreadId } from '../domain/primitives.js';
 import type { LocalStateStore } from '../state/local-state.js';
@@ -23,6 +24,23 @@ export interface ResolvedTarget {
 }
 
 export async function resolveTarget(options: ResolveTargetOptions): Promise<ResolvedTarget> {
+  const contact = await options.store.getContact(options.address);
+  if (contact !== undefined) {
+    if (options.explicitSocketPath !== undefined) {
+      const explicitEndpoint = await createEndpointCandidate(
+        options.explicitSocketPath,
+        'explicit',
+      );
+      if (explicitEndpoint.endpointId !== contact.endpointId) {
+        throw new Error('Contact target does not match --socket');
+      }
+      return { endpoint: explicitEndpoint, threadId: contact.threadId };
+    }
+    return {
+      endpoint: await resolveEndpointById(contact.endpointId, options),
+      threadId: contact.threadId,
+    };
+  }
   const parsedAddress = parseSessionAddress(options.address);
   if (options.explicitSocketPath !== undefined) {
     const endpoint = await createEndpointCandidate(options.explicitSocketPath, 'explicit');
@@ -84,6 +102,22 @@ export async function resolveTarget(options: ResolveTargetOptions): Promise<Reso
     ),
     threadId,
   };
+}
+
+export async function resolveEndpointById(
+  endpointId: string,
+  options: Pick<ResolveTargetOptions, 'environment' | 'store'>,
+): Promise<EndpointCandidate> {
+  const validatedEndpointId = validateEndpointId(endpointId);
+  const candidates = await collectEndpointCandidates({
+    environment: options.environment,
+    store: options.store,
+  });
+  const endpoint = candidates.find((candidate) => candidate.endpointId === validatedEndpointId);
+  if (endpoint === undefined) {
+    throw new Error('Endpoint-aware target refers to an unknown endpoint');
+  }
+  return endpoint;
 }
 
 export type EndpointMembership =

@@ -3,6 +3,7 @@ import { AppServerClient } from '../app-server/client.js';
 import type { CodexThread } from '../app-server/schemas.js';
 import {
   listThreads,
+  scanThreadCatalog,
   type ListThreadsOptions,
   validateThreadListLimit,
 } from '../app-server/threads.js';
@@ -54,6 +55,14 @@ export interface EndpointDiscoveryResult {
   readonly sessions: readonly DiscoveredSession[];
   readonly error?: Error;
   readonly registration?: EndpointRegistrationStatus;
+  readonly complete?: boolean;
+}
+
+export interface DiscoverCompleteSessionsOptions {
+  readonly candidates: readonly EndpointCandidate[];
+  readonly requestTimeoutMs?: number;
+  readonly discoveryTimeoutMs?: number;
+  readonly concurrency?: number;
 }
 
 export async function collectEndpointCandidates(
@@ -119,39 +128,51 @@ export async function discoverSessions(
   const candidates = await Promise.all(
     options.candidates.map((candidate) => validateEndpointCandidate(candidate)),
   );
-  const results = new Array<EndpointDiscoveryResult>(candidates.length);
-  let nextIndex = 0;
-
-  async function worker(): Promise<void> {
-    while (nextIndex < candidates.length) {
-      const index = nextIndex;
-      nextIndex += 1;
-      const candidate = candidates[index];
-      if (candidate === undefined) {
-        continue;
-      }
-      results[index] = await probeCandidate(candidate, {
-        limit,
-        ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
-        ...(options.searchTerm === undefined ? {} : { searchTerm: options.searchTerm }),
-        requestTimeoutMs,
-        discoveryTimeoutMs,
-      });
-      if (
-        results[index]?.status === 'reachable' &&
-        candidate.source === 'explicit' &&
-        options.registerSuccessfulExplicit === true &&
-        options.store !== undefined
-      ) {
-        const registration = await registerEndpointIfCapacity(options.store, candidate);
-        results[index] = { ...results[index], registration };
-      }
+  const results = await mapCandidatesConcurrently(candidates, concurrency, async (candidate) => {
+    let result = await probeCandidate(candidate, {
+      limit,
+      ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
+      ...(options.searchTerm === undefined ? {} : { searchTerm: options.searchTerm }),
+      requestTimeoutMs,
+      discoveryTimeoutMs,
+    });
+    if (
+      result.status === 'reachable' &&
+      candidate.source === 'explicit' &&
+      options.registerSuccessfulExplicit === true &&
+      options.store !== undefined
+    ) {
+      const registration = await registerEndpointIfCapacity(options.store, candidate);
+      result = { ...result, registration };
     }
-  }
+    return result;
+  });
 
-  const workerCount = Math.min(concurrency, candidates.length);
-  await Promise.all(Array.from({ length: workerCount }, () => worker()));
   return limitMode === 'per-endpoint' ? results : applyGlobalLimit(results, limit);
+}
+
+export async function discoverCompleteSessions(
+  options: DiscoverCompleteSessionsOptions,
+): Promise<EndpointDiscoveryResult[]> {
+  validateCandidateCount(options.candidates.length);
+  const concurrency = validateDiscoveryConcurrency(options.concurrency ?? 4);
+  const requestTimeoutMs = validatePositiveSafeInteger(
+    options.requestTimeoutMs ?? 20_000,
+    'Discovery request timeout',
+  );
+  const discoveryTimeoutMs = validatePositiveSafeInteger(
+    options.discoveryTimeoutMs ?? 2_000,
+    'Discovery timeout',
+  );
+  const candidates = await Promise.all(
+    options.candidates.map((candidate) => validateEndpointCandidate(candidate)),
+  );
+  return mapCandidatesConcurrently(candidates, concurrency, (candidate) =>
+    probeCompleteCandidate(candidate, {
+      requestTimeoutMs,
+      discoveryTimeoutMs,
+    }),
+  );
 }
 
 export async function probeEndpoint(
@@ -223,6 +244,79 @@ async function probeCandidate(
   } finally {
     await client.close();
   }
+}
+
+async function probeCompleteCandidate(
+  candidate: EndpointCandidate,
+  options: {
+    readonly requestTimeoutMs: number;
+    readonly discoveryTimeoutMs: number;
+  },
+): Promise<EndpointDiscoveryResult> {
+  const client = new AppServerClient({
+    socketPath: candidate.socketPath,
+    requestTimeoutMs: Math.min(options.requestTimeoutMs, options.discoveryTimeoutMs),
+    connectTimeoutMs: options.discoveryTimeoutMs,
+  });
+  try {
+    await client.connect();
+  } catch (error) {
+    await client.close();
+    return unreachableResult(candidate, error);
+  }
+  try {
+    const catalog = await scanThreadCatalog(client);
+    return {
+      endpointId: candidate.endpointId,
+      source: candidate.source,
+      ...(candidate.label === undefined ? {} : { label: candidate.label }),
+      status: 'reachable',
+      complete: catalog.status === 'complete',
+      sessions: catalog.threads.map((thread) => ({
+        endpointId: candidate.endpointId,
+        address: formatSessionAddress(candidate.endpointId, thread.id),
+        thread,
+      })),
+    };
+  } finally {
+    await client.close();
+  }
+}
+
+function unreachableResult(candidate: EndpointCandidate, error: unknown): EndpointDiscoveryResult {
+  return {
+    endpointId: candidate.endpointId,
+    source: candidate.source,
+    ...(candidate.label === undefined ? {} : { label: candidate.label }),
+    status: 'unreachable',
+    sessions: [],
+    error: error instanceof Error ? error : new Error(String(error)),
+  };
+}
+
+async function mapCandidatesConcurrently<T>(
+  candidates: readonly EndpointCandidate[],
+  concurrency: number,
+  operation: (candidate: EndpointCandidate) => Promise<T>,
+): Promise<T[]> {
+  const results = new Array<T>(candidates.length);
+  let nextIndex = 0;
+
+  async function worker(): Promise<void> {
+    while (nextIndex < candidates.length) {
+      const index = nextIndex;
+      nextIndex += 1;
+      const candidate = candidates[index];
+      if (candidate !== undefined) {
+        results[index] = await operation(candidate);
+      }
+    }
+  }
+
+  await Promise.all(
+    Array.from({ length: Math.min(concurrency, candidates.length) }, () => worker()),
+  );
+  return results;
 }
 
 function validateCandidateCount(count: number): void {

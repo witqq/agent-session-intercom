@@ -23,6 +23,10 @@ export type ThreadMembershipResult =
   | { readonly status: 'absent' }
   | { readonly status: 'indeterminate' };
 
+export type ThreadCatalogScanResult =
+  | { readonly status: 'complete'; readonly threads: readonly CodexThread[] }
+  | { readonly status: 'indeterminate'; readonly threads: readonly CodexThread[] };
+
 const ADDRESSABLE_SOURCE_KINDS = [
   'cli',
   'vscode',
@@ -37,7 +41,8 @@ const ADDRESSABLE_SOURCE_KINDS = [
 ] as const;
 
 export const MAX_THREAD_LIST_LIMIT = 500;
-const THREAD_MEMBERSHIP_PAGE_LIMIT = 100;
+const THREAD_SCAN_PAGE_LIMIT = 100;
+const THREAD_SCAN_PAGE_SIZE = 100;
 
 export function validateThreadListLimit(limit: number, label = 'Thread list limit'): number {
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_THREAD_LIST_LIMIT) {
@@ -93,6 +98,43 @@ export async function readThread(client: AppServerClient, threadId: string): Pro
   return result.thread;
 }
 
+export async function scanThreadCatalog(client: AppServerClient): Promise<ThreadCatalogScanResult> {
+  const threads: CodexThread[] = [];
+  let cursor: string | null = null;
+  const observedCursors = new Set<string>();
+
+  for (let page = 0; page < THREAD_SCAN_PAGE_LIMIT; page += 1) {
+    let response: unknown;
+    try {
+      response = await client.request(
+        'thread/list',
+        buildThreadListParams({}, cursor, THREAD_SCAN_PAGE_SIZE),
+      );
+    } catch {
+      return { status: 'indeterminate', threads };
+    }
+    const parsedResult = threadListResultSchema.safeParse(response);
+    if (!parsedResult.success) {
+      return { status: 'indeterminate', threads };
+    }
+    const result = parsedResult.data;
+    if (result.data.length > THREAD_SCAN_PAGE_SIZE) {
+      return { status: 'indeterminate', threads };
+    }
+    threads.push(...result.data);
+    if (result.nextCursor === null) {
+      return { status: 'complete', threads };
+    }
+    if (observedCursors.has(result.nextCursor)) {
+      return { status: 'indeterminate', threads };
+    }
+    observedCursors.add(result.nextCursor);
+    cursor = result.nextCursor;
+  }
+
+  return { status: 'indeterminate', threads };
+}
+
 export async function findThreadById(
   client: AppServerClient,
   threadId: string,
@@ -101,9 +143,9 @@ export async function findThreadById(
   let cursor: string | null = null;
   const observedCursors = new Set<string>();
 
-  for (let page = 0; page < THREAD_MEMBERSHIP_PAGE_LIMIT; page += 1) {
+  for (let page = 0; page < THREAD_SCAN_PAGE_LIMIT; page += 1) {
     const result = threadListResultSchema.parse(
-      await client.request('thread/list', buildThreadListParams({}, cursor, 100)),
+      await client.request('thread/list', buildThreadListParams({}, cursor, THREAD_SCAN_PAGE_SIZE)),
     );
     const thread = result.data.find((candidate) => candidate.id === validatedThreadId);
     if (thread !== undefined) {

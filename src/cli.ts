@@ -6,7 +6,13 @@ import { classifyAppServerDispatchError } from './app-server/delivery-errors.js'
 import { validateThreadListLimit } from './app-server/threads.js';
 import { loadEnvironment } from './config/environment.js';
 import {
+  buildPeerSummaries,
+  contactObservation,
+  contactObservations,
+} from './core/address-book.js';
+import {
   collectEndpointCandidates,
+  discoverCompleteSessions,
   discoverSessions,
   probeEndpoint,
   sessionProjectName,
@@ -17,9 +23,15 @@ import {
   type EndpointRegistrationStatus,
 } from './core/register-endpoint.js';
 import { deliverReliably } from './core/reliable-delivery.js';
+import { prepareReplyDelivery } from './core/reply-message.js';
 import { resolveSource } from './core/resolve-source.js';
 import { dispatchSerializedMessage } from './core/send-message.js';
-import { resolveTarget } from './core/resolve-target.js';
+import {
+  inspectThreadMembership,
+  resolveEndpointById,
+  resolveTarget,
+} from './core/resolve-target.js';
+import { findPeers, normalizeContactAlias, type FindPeersResult } from './domain/contacts.js';
 import {
   assertMatchingDeliveryRequestDigest,
   deliveryRequestDigest,
@@ -74,6 +86,14 @@ interface SendOptions extends OutputOptions, ConnectionOptions {
 interface EndpointAddOptions extends OutputOptions {
   readonly label?: string;
 }
+
+interface WhoOptions extends OutputOptions {
+  readonly limit: string;
+}
+
+interface ContactAddOptions extends OutputOptions, ConnectionOptions {}
+
+interface ReplyOptions extends SendOptions {}
 
 type EndpointOutputOptions = OutputOptions;
 
@@ -223,6 +243,7 @@ program
     const sourceEndpointId = options.fromEndpoint ?? environment.sourceEndpointId;
     const existingDelivery = await store.getDelivery(messageId);
     if (existingDelivery !== undefined) {
+      const contactTarget = await store.getContact(target);
       const parsedTarget = parseSessionAddress(target);
       const explicitTargetEndpoint =
         options.socket === undefined
@@ -243,10 +264,11 @@ program
         target: {
           scheme: 'codex-thread',
           endpointId:
+            contactTarget?.endpointId ??
             parsedTarget?.endpointId ??
             explicitTargetEndpoint?.endpointId ??
             existingDelivery.targetEndpointId,
-          threadId: parsedTarget?.threadId ?? target,
+          threadId: contactTarget?.threadId ?? parsedTarget?.threadId ?? target,
         },
         text: validatedMessage,
         ttlMs,
@@ -333,6 +355,306 @@ program
           ? ' Endpoint was not persisted because the registry is full.'
           : ''
       }`,
+    );
+    if (result.status !== 'delivered') {
+      process.exitCode = 1;
+    }
+  });
+
+program
+  .command('who')
+  .description('List live agents and their stable contact aliases')
+  .addOption(new Option('--limit <count>', 'maximum live sessions to return').default('500'))
+  .option('--json', 'emit one JSON result')
+  .option('--ndjson', 'emit a JSON line')
+  .action(async (options: WhoOptions) => {
+    assertOutputMode(options);
+    const limit = validateThreadListLimit(Number(options.limit), '--limit');
+    const environment = loadEnvironment();
+    const store = new LocalStateStore(environment.statePath);
+    const endpoints = await discoverSessions({
+      candidates: await collectEndpointCandidates({ environment, store }),
+      limit,
+      requestTimeoutMs: environment.requestTimeoutMs,
+      discoveryTimeoutMs: environment.discoveryTimeoutMs,
+      concurrency: environment.discoveryConcurrency,
+    });
+    await store.refreshContacts(contactObservations(endpoints));
+    const agents = buildPeerSummaries(endpoints, await store.listContacts());
+    const result = {
+      type: 'agent-list',
+      version: 1,
+      endpoints: endpoints.map((endpoint) => ({
+        endpointId: endpoint.endpointId,
+        status: endpoint.status,
+        ...(endpoint.label === undefined ? {} : { label: endpoint.label }),
+      })),
+      agents,
+    };
+    const endpointLines = result.endpoints
+      .filter((endpoint) => endpoint.status === 'unreachable')
+      .map((endpoint) => `Endpoint ${endpoint.endpointId}\tunreachable`);
+    const agentLines = agents.map(
+      (agent) =>
+        `${agent.alias ?? agent.address}\t${agent.live ? (agent.status ?? 'live') : 'known'}\t${agent.project ?? '-'}\t${agent.displayLabel ?? '-'}`,
+    );
+    printValue(result, options, [...endpointLines, ...agentLines].join('\n') || 'No agents found.');
+  });
+
+program
+  .command('find')
+  .description('Resolve one contact alias or safe agent metadata query')
+  .argument('<query>', 'exact alias or safe project/title/thread search')
+  .option('--json', 'emit one JSON result')
+  .option('--ndjson', 'emit a JSON line')
+  .action(async (query: string, options: OutputOptions) => {
+    assertOutputMode(options);
+    validateNonBlankString(query, 'Contact query');
+    const environment = loadEnvironment();
+    const store = new LocalStateStore(environment.statePath);
+    const exactContact = await store.getContact(query);
+    let result: FindPeersResult;
+    if (exactContact !== undefined) {
+      result = findPeers(query, buildPeerSummaries([], [exactContact]));
+    } else {
+      const endpoints = await discoverCompleteSessions({
+        candidates: await collectEndpointCandidates({ environment, store }),
+        requestTimeoutMs: environment.requestTimeoutMs,
+        discoveryTimeoutMs: environment.discoveryTimeoutMs,
+        concurrency: environment.discoveryConcurrency,
+      });
+      if (
+        endpoints.some((endpoint) => endpoint.status === 'reachable' && endpoint.complete !== true)
+      ) {
+        throw new Error(
+          'Cannot establish complete agent metadata search within the bounded scan; use an exact contact alias or endpoint-aware address',
+        );
+      }
+      await store.refreshContacts(contactObservations(endpoints));
+      result = findPeers(query, buildPeerSummaries(endpoints, await store.listContacts()));
+    }
+    const output = { type: 'agent-find', version: 1, ...result };
+    printValue(
+      output,
+      options,
+      result.kind === 'one'
+        ? `${result.matches[0].alias ?? result.matches[0].address}\t${result.matches[0].address}`
+        : result.kind === 'many'
+          ? `Ambiguous: ${result.matches.map((match) => match.alias ?? match.address).join(', ')}`
+          : 'No matching agent.',
+    );
+    if (result.kind !== 'one') {
+      process.exitCode = 1;
+    }
+  });
+
+const contactsCommand = program
+  .command('contacts')
+  .description('Manage stable local contact aliases');
+
+contactsCommand
+  .command('add')
+  .description('Assign a stable alias to one live endpoint-aware session')
+  .argument('<alias>', 'stable case-insensitive alias')
+  .argument('<target>', 'thread id or endpoint-aware session address')
+  .option('--socket <path>', 'existing Codex app-server Unix socket path')
+  .option('--json', 'emit one JSON result')
+  .option('--ndjson', 'emit a JSON line')
+  .action(async (alias: string, target: string, options: ContactAddOptions) => {
+    assertOutputMode(options);
+    const environment = loadEnvironment();
+    const store = new LocalStateStore(environment.statePath);
+    const resolved = await resolveTarget({
+      address: target,
+      environment,
+      store,
+      ...(options.socket === undefined ? {} : { explicitSocketPath: options.socket }),
+    });
+    const [membership] = await inspectThreadMembership(
+      [resolved.endpoint],
+      resolved.threadId,
+      environment,
+    );
+    if (membership?.status !== 'found') {
+      throw new Error('Contact target is not a live session on the selected endpoint');
+    }
+    await store.addEndpoint(await toRegisteredEndpoint(resolved.endpoint));
+    const contact = await store.addContact({
+      alias,
+      ...contactObservation(resolved.endpoint.endpointId, membership.thread),
+    });
+    const result = { type: 'contact-added', version: 1, contact };
+    printValue(
+      result,
+      options,
+      `Added ${contact.alias} as ${contact.endpointId}:${contact.threadId}.`,
+    );
+  });
+
+contactsCommand
+  .command('rename')
+  .description('Rename a contact without rebinding its session')
+  .argument('<alias>', 'existing alias')
+  .argument('<new-alias>', 'new stable alias')
+  .option('--json', 'emit one JSON result')
+  .option('--ndjson', 'emit a JSON line')
+  .action(async (alias: string, newAlias: string, options: OutputOptions) => {
+    assertOutputMode(options);
+    const environment = loadEnvironment();
+    const contact = await new LocalStateStore(environment.statePath).renameContact(alias, newAlias);
+    const result = { type: 'contact-renamed', version: 1, contact };
+    printValue(result, options, `Renamed contact to ${contact.alias}.`);
+  });
+
+contactsCommand
+  .command('remove')
+  .description('Remove a contact alias')
+  .argument('<alias>', 'existing alias')
+  .option('--json', 'emit one JSON result')
+  .option('--ndjson', 'emit a JSON line')
+  .action(async (alias: string, options: OutputOptions) => {
+    assertOutputMode(options);
+    const normalizedAlias = normalizeContactAlias(alias);
+    const environment = loadEnvironment();
+    if (!(await new LocalStateStore(environment.statePath).removeContact(normalizedAlias))) {
+      throw new Error('Contact alias was not found');
+    }
+    const result = { type: 'contact-removed', version: 1, alias: normalizedAlias };
+    printValue(result, options, `Removed contact ${normalizedAlias}.`);
+  });
+
+program
+  .command('reply')
+  .description('Reply to the original sender of a recorded intercom delivery')
+  .argument('<original-message-id>', 'message id of the original delivery')
+  .argument('<message>', 'reply text')
+  .option('--from-thread <thread-id>', 'override sender thread id')
+  .option('--from-endpoint <endpoint-id>', 'canonical sender app-server endpoint id')
+  .option('--from-project <name>', 'sender project name')
+  .option('--from-label <label>', 'human-readable sender label')
+  .option('--message-id <uuid>', 'stable idempotency key for this reply')
+  .addOption(new Option('--ttl-ms <milliseconds>', 'delivery lifetime').default('300000'))
+  .addOption(new Option('--retry-count <count>', 'safe automatic retry count').default('2'))
+  .addOption(new Option('--retry-delay-ms <milliseconds>', 'initial retry delay').default('250'))
+  .addOption(new Option('--retry-backoff <factor>', 'retry backoff factor').default('2'))
+  .addOption(new Option('--retry-jitter <ratio>', 'retry jitter from 0 through 1').default('0.2'))
+  .option('--retry-unknown', 'explicitly authorize one retry of an unknown reply')
+  .option('--json', 'emit one JSON result')
+  .option('--ndjson', 'emit a JSON line')
+  .action(async (originalMessageIdInput: string, message: string, options: ReplyOptions) => {
+    assertOutputMode(options);
+    const originalMessageId = validateMessageId(originalMessageIdInput);
+    const validatedMessage = nonBlankTextSchema.parse(message);
+    const messageId = validateMessageId(options.messageId);
+    const ttlMs = validatePositiveSafeInteger(Number(options.ttlMs), '--ttl-ms');
+    if (ttlMs > MAX_TTL_MS) {
+      throw new Error(`--ttl-ms must not exceed ${MAX_TTL_MS}`);
+    }
+    const retryPolicy = validateRetryPolicy({
+      retryCount: Number(options.retryCount),
+      initialDelayMs: Number(options.retryDelayMs),
+      backoff: Number(options.retryBackoff),
+      jitter: Number(options.retryJitter),
+    });
+    const environment = loadEnvironment();
+    const senderThreadId = options.fromThread?.trim() || environment.senderThreadId;
+    if (senderThreadId === undefined) {
+      throw new Error(
+        'Sender thread id is unavailable; pass --from-thread or run inside Codex with CODEX_THREAD_ID',
+      );
+    }
+    const store = new LocalStateStore(environment.statePath);
+    const original = await store.getDelivery(originalMessageId);
+    if (original === undefined) {
+      throw new Error('Original delivery record was not found');
+    }
+    const sourceEndpointId = options.fromEndpoint ?? environment.sourceEndpointId;
+    const existingReply = await store.getDelivery(messageId);
+    if (existingReply !== undefined) {
+      const preflightRequest = normalizeDeliveryRequest({
+        sender: {
+          kind: 'codex-agent',
+          threadId: senderThreadId,
+          address: {
+            scheme: 'codex-thread',
+            endpointId: sourceEndpointId ?? existingReply.senderEndpointId,
+            threadId: senderThreadId,
+          },
+          project: { name: options.fromProject ?? environment.defaultProjectName },
+          ...(options.fromLabel === undefined ? {} : { label: options.fromLabel }),
+        },
+        target: {
+          scheme: 'codex-thread',
+          endpointId: original.senderEndpointId,
+          threadId: original.senderThreadId,
+        },
+        text: validatedMessage,
+        ttlMs,
+        correlationId: original.messageId,
+      });
+      assertMatchingDeliveryRequestDigest(
+        existingReply.requestDigest,
+        deliveryRequestDigest(preflightRequest),
+      );
+    }
+    const sourceAddress = await resolveSource({
+      sourceThreadId: senderThreadId,
+      ...(sourceEndpointId === undefined ? {} : { sourceEndpointId }),
+      allowEndpointInference: options.fromThread === undefined,
+      environment,
+      store,
+    });
+    const sender = {
+      kind: 'codex-agent' as const,
+      threadId: senderThreadId,
+      address: sourceAddress,
+      project: { name: options.fromProject ?? environment.defaultProjectName },
+      ...(options.fromLabel === undefined ? {} : { label: options.fromLabel }),
+    };
+    const reply = prepareReplyDelivery(original, sender);
+    const targetEndpoint = await resolveEndpointById(reply.target.endpointId, {
+      environment,
+      store,
+    });
+    const result = await deliverReliably({
+      store,
+      sender: reply.sender,
+      target: reply.target,
+      text: validatedMessage,
+      ttlMs,
+      messageId,
+      correlationId: reply.correlationId,
+      retryUnknown: options.retryUnknown ?? false,
+      retryPolicy,
+      classifyDispatchError: classifyAppServerDispatchError,
+      dispatch: async (envelope) => {
+        const client = new AppServerClient({
+          socketPath: targetEndpoint.socketPath,
+          requestTimeoutMs: environment.requestTimeoutMs,
+        });
+        await client.connect();
+        try {
+          return await dispatchSerializedMessage(
+            client,
+            reply.target.threadId,
+            serializeEnvelopeV2(envelope),
+          );
+        } finally {
+          await client.close();
+        }
+      },
+    });
+    const output = {
+      ...result,
+      sender,
+      replyTo: sourceAddress,
+      target: reply.target,
+      correlationId: reply.correlationId,
+    };
+    printValue(
+      output,
+      options,
+      `Reply ${output.messageId} ${output.status} after attempt ${output.attempt}.`,
     );
     if (result.status !== 'delivered') {
       process.exitCode = 1;

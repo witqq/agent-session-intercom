@@ -1,4 +1,10 @@
 export {
+  buildPeerSummaries,
+  contactObservation,
+  contactObservations,
+  type ContactObservation,
+} from './core/address-book.js';
+export {
   AppServerClient,
   AppServerRequestError,
   type AppServerClientOptions,
@@ -6,7 +12,13 @@ export {
 } from './app-server/client.js';
 export type { CodexThread } from './app-server/schemas.js';
 export { classifyAppServerDispatchError } from './app-server/delivery-errors.js';
-export { listThreads, readThread, type ListThreadsOptions } from './app-server/threads.js';
+export {
+  listThreads,
+  readThread,
+  scanThreadCatalog,
+  type ListThreadsOptions,
+  type ThreadCatalogScanResult,
+} from './app-server/threads.js';
 export {
   loadEnvironment,
   MAX_DISCOVERY_CONCURRENCY,
@@ -15,11 +27,13 @@ export {
 } from './config/environment.js';
 export {
   collectEndpointCandidates,
+  discoverCompleteSessions,
   discoverSessions,
   MAX_DISCOVERY_ENDPOINTS,
   probeEndpoint,
   sessionProjectName,
   type CollectEndpointCandidatesOptions,
+  type DiscoverCompleteSessionsOptions,
   type DiscoveredSession,
   type DiscoverSessionsOptions,
   type EndpointDiscoveryResult,
@@ -31,11 +45,25 @@ export {
   type ReliableDeliveryResult,
 } from './core/reliable-delivery.js';
 export { resolveSource, type ResolveSourceOptions } from './core/resolve-source.js';
+export { prepareReplyDelivery, type ReplyDeliveryRequest } from './core/reply-message.js';
 export {
   resolveTarget,
+  resolveEndpointById,
   type ResolvedTarget,
   type ResolveTargetOptions,
 } from './core/resolve-target.js';
+export {
+  contactAliasSchema,
+  contactSchema,
+  findPeers,
+  MAX_CONTACTS,
+  normalizeContactAlias,
+  validateContact,
+  type Contact,
+  type ContactInput,
+  type FindPeersResult,
+  type PeerSummary,
+} from './domain/contacts.js';
 export {
   canonicalizeSocketPath,
   createEndpointCandidate,
@@ -107,11 +135,13 @@ export {
   LocalStateStore,
   localStateV1Schema,
   localStateV2Schema,
+  localStateV3Schema,
   MAX_REGISTERED_ENDPOINTS,
   registeredEndpointSchema,
   type LocalStateStoreOptions,
   type LocalStateV1,
   type LocalStateV2,
+  type LocalStateV3,
   type LocalState,
   type RegisteredEndpoint,
 } from './state/local-state.js';

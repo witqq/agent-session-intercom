@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { performance } from 'node:perf_hooks';
 import { afterEach, describe, expect, it } from 'vitest';
 import { toRegisteredEndpoint } from '../../src/core/discover-sessions.js';
 import { MAX_TTL_MS } from '../../src/domain/delivery.js';
@@ -14,6 +15,7 @@ import {
 import { createLocalStateStoreForTesting } from '../../src/state/local-state-testing.js';
 
 const temporaryDirectories: string[] = [];
+const CONTACT_REFRESH_PERFORMANCE_LIMIT_MS = 1_000;
 
 afterEach(async () => {
   await Promise.all(
@@ -393,6 +395,263 @@ describe('private local endpoint state', () => {
     ).rejects.toThrow(`Endpoint registry is limited to ${MAX_REGISTERED_ENDPOINTS} entries`);
     expect(await readFile(statePath, 'utf8')).toBe(before);
   });
+
+  it('migrates endpoint-only v1 state through v2 to v3 on the first contact write', async () => {
+    const statePath = await createStatePath();
+    const endpoint = await endpointFixture(statePath, 'contact.sock');
+    const store = new LocalStateStore(statePath);
+    await store.addEndpoint(endpoint);
+
+    await store.addContact({
+      alias: 'REPORT-Agent',
+      endpointId: endpoint.endpointId,
+      threadId: 'thread-report',
+      project: 'reports',
+    });
+
+    expect(await store.read()).toEqual({
+      schemaVersion: 3,
+      endpoints: [endpoint],
+      deliveries: [],
+      contacts: [
+        {
+          alias: 'report-agent',
+          endpointId: endpoint.endpointId,
+          threadId: 'thread-report',
+          project: 'reports',
+        },
+      ],
+    });
+    expect((await stat(statePath)).mode & 0o777).toBe(0o600);
+  });
+
+  it('preserves complete v2 delivery records byte-for-value when migrating to v3', async () => {
+    const statePath = await createStatePath();
+    const endpoint = await endpointFixture(statePath, 'contact.sock');
+    const delivery = preparedDeliveryRecordFixture({
+      senderEndpointId: endpoint.endpointId,
+    });
+    await mkdir(dirname(statePath), { recursive: true, mode: 0o700 });
+    await writeFile(
+      statePath,
+      `${JSON.stringify({ schemaVersion: 2, endpoints: [endpoint], deliveries: [delivery] })}\n`,
+      { mode: 0o600 },
+    );
+
+    const store = new LocalStateStore(statePath);
+    await store.addContact({
+      alias: 'sender',
+      endpointId: endpoint.endpointId,
+      threadId: 'thread-sender',
+    });
+
+    const migrated = await store.read();
+    expect(migrated).toMatchObject({ schemaVersion: 3, endpoints: [endpoint] });
+    expect(migrated.schemaVersion === 3 ? migrated.deliveries : []).toEqual([delivery]);
+  });
+
+  it('requires explicit rename and never rebinds aliases or canonical addresses', async () => {
+    const statePath = await createStatePath();
+    const first = await endpointFixture(statePath, 'first-contact.sock');
+    const second = await endpointFixture(statePath, 'second-contact.sock');
+    const store = new LocalStateStore(statePath);
+    await store.addEndpoint(first);
+    await store.addEndpoint(second);
+    await store.addContact({
+      alias: 'report',
+      endpointId: first.endpointId,
+      threadId: 'thread-one',
+    });
+
+    await expect(
+      store.addContact({ alias: 'REPORT', endpointId: second.endpointId, threadId: 'thread-two' }),
+    ).rejects.toThrow('already assigned');
+    await expect(
+      store.addContact({ alias: 'other', endpointId: first.endpointId, threadId: 'thread-one' }),
+    ).rejects.toThrow('rename it explicitly');
+    await expect(store.renameContact('REPORT', 'Primary')).resolves.toMatchObject({
+      alias: 'primary',
+      endpointId: first.endpointId,
+      threadId: 'thread-one',
+    });
+    await expect(store.removeContact('PRIMARY')).resolves.toBe(true);
+    await expect(store.listContacts()).resolves.toEqual([]);
+  });
+
+  it('retains concurrent contact additions and refreshes metadata without changing aliases', async () => {
+    const statePath = await createStatePath();
+    const first = await endpointFixture(statePath, 'first-contact.sock');
+    const second = await endpointFixture(statePath, 'second-contact.sock');
+    const seed = new LocalStateStore(statePath);
+    await seed.addEndpoint(first);
+    await seed.addEndpoint(second);
+
+    await Promise.all([
+      new LocalStateStore(statePath).addContact({
+        alias: 'First',
+        endpointId: first.endpointId,
+        threadId: 'thread-one',
+        displayLabel: 'Old label',
+      }),
+      new LocalStateStore(statePath).addContact({
+        alias: 'Second',
+        endpointId: second.endpointId,
+        threadId: 'thread-two',
+      }),
+    ]);
+    await seed.refreshContacts([
+      {
+        endpointId: first.endpointId,
+        threadId: 'thread-one',
+        project: 'reports',
+        displayLabel: 'Current label',
+        lastSeenAt: '2026-08-15T12:00:00.000Z',
+      },
+    ]);
+
+    expect(await seed.listContacts()).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          alias: 'first',
+          project: 'reports',
+          displayLabel: 'Current label',
+          lastSeenAt: '2026-08-15T12:00:00.000Z',
+        }),
+        expect.objectContaining({ alias: 'second', threadId: 'thread-two' }),
+      ]),
+    );
+  });
+
+  it('keeps the first metadata observation when a canonical address is duplicated', async () => {
+    const statePath = await createStatePath();
+    const endpoint = await endpointFixture(statePath, 'duplicate-observation.sock');
+    const store = new LocalStateStore(statePath);
+    await store.addEndpoint(endpoint);
+    await store.addContact({
+      alias: 'report',
+      endpointId: endpoint.endpointId,
+      threadId: 'thread-report',
+    });
+
+    await store.refreshContacts([
+      {
+        endpointId: endpoint.endpointId,
+        threadId: 'thread-report',
+        project: 'first-project',
+        displayLabel: 'First label',
+        lastSeenAt: '2026-08-15T12:00:00.000Z',
+      },
+      {
+        endpointId: endpoint.endpointId,
+        threadId: 'thread-report',
+        project: 'second-project',
+        displayLabel: 'Second label',
+        lastSeenAt: '2026-08-15T13:00:00.000Z',
+      },
+    ]);
+
+    await expect(store.getContact('report')).resolves.toMatchObject({
+      project: 'first-project',
+      displayLabel: 'First label',
+      lastSeenAt: '2026-08-15T12:00:00.000Z',
+    });
+  });
+
+  it('refreshes representative large contact and observation sets within the linear-time threshold', async () => {
+    const statePath = await createStatePath();
+    const endpoint = await endpointFixture(statePath, 'large-refresh.sock');
+    const contacts = Array.from({ length: 4_000 }, (_, index) => ({
+      alias: `agent-${index}`,
+      endpointId: endpoint.endpointId,
+      threadId: `thread-contact-${index}`,
+    }));
+    const observations = [
+      ...Array.from({ length: 36_000 }, (_, index) => ({
+        endpointId: endpoint.endpointId,
+        threadId: `thread-unmatched-${index}`,
+      })),
+      ...contacts.map((contact) => ({
+        endpointId: contact.endpointId,
+        threadId: contact.threadId,
+        displayLabel: 'Current label',
+      })),
+    ];
+    await mkdir(dirname(statePath), { recursive: true, mode: 0o700 });
+    await writeFile(
+      statePath,
+      `${JSON.stringify({ schemaVersion: 3, endpoints: [endpoint], deliveries: [], contacts })}\n`,
+      { mode: 0o600 },
+    );
+    const store = new LocalStateStore(statePath);
+
+    const startedAt = performance.now();
+    await store.refreshContacts(observations);
+    const durationMs = performance.now() - startedAt;
+
+    expect(durationMs).toBeLessThan(CONTACT_REFRESH_PERFORMANCE_LIMIT_MS);
+    const refreshed = await store.listContacts();
+    expect(refreshed).toHaveLength(contacts.length);
+    expect(refreshed[0]).toMatchObject({ alias: 'agent-0', displayLabel: 'Current label' });
+    expect(refreshed.at(-1)).toMatchObject({
+      alias: 'agent-3999',
+      displayLabel: 'Current label',
+    });
+  });
+
+  it('rejects contact-referenced endpoint removal without changing v3 bytes', async () => {
+    const statePath = await createStatePath();
+    const endpoint = await endpointFixture(statePath, 'contact.sock');
+    const store = new LocalStateStore(statePath);
+    await store.addEndpoint(endpoint);
+    await store.addContact({
+      alias: 'report',
+      endpointId: endpoint.endpointId,
+      threadId: 'thread-one',
+    });
+    const before = await readFile(statePath, 'utf8');
+
+    await expect(store.removeEndpoint(endpoint.endpointId)).rejects.toThrow(
+      'referenced by a contact',
+    );
+    expect(await readFile(statePath, 'utf8')).toBe(before);
+    await expect(store.getContact('REPORT')).resolves.toMatchObject({ alias: 'report' });
+  });
+
+  it('rejects duplicate aliases and addresses in persisted v3 state without overwrite', async () => {
+    const statePath = await createStatePath();
+    const endpoint = await endpointFixture(statePath, 'contact.sock');
+    const duplicateState = `${JSON.stringify({
+      schemaVersion: 3,
+      endpoints: [endpoint],
+      deliveries: [],
+      contacts: [
+        { alias: 'duplicate', endpointId: endpoint.endpointId, threadId: 'thread-one' },
+        { alias: 'duplicate', endpointId: endpoint.endpointId, threadId: 'thread-two' },
+      ],
+    })}\n`;
+    await mkdir(dirname(statePath), { recursive: true });
+    await writeFile(statePath, duplicateState, { mode: 0o600 });
+
+    await expect(new LocalStateStore(statePath).read()).rejects.toThrow(
+      'Contact aliases must be unique',
+    );
+    expect(await readFile(statePath, 'utf8')).toBe(duplicateState);
+
+    const duplicateAddressState = `${JSON.stringify({
+      schemaVersion: 3,
+      endpoints: [endpoint],
+      deliveries: [],
+      contacts: [
+        { alias: 'first', endpointId: endpoint.endpointId, threadId: 'thread-one' },
+        { alias: 'second', endpointId: endpoint.endpointId, threadId: 'thread-one' },
+      ],
+    })}\n`;
+    await writeFile(statePath, duplicateAddressState, { mode: 0o600 });
+    await expect(new LocalStateStore(statePath).read()).rejects.toThrow(
+      'Contact addresses must be unique',
+    );
+    expect(await readFile(statePath, 'utf8')).toBe(duplicateAddressState);
+  });
 });
 
 async function createStatePath(): Promise<string> {
@@ -451,5 +710,16 @@ function deliveryRecordFixture(overrides: Record<string, unknown> = {}) {
     status: 'unknown',
     reason: 'ambiguous',
     ...overrides,
+  };
+}
+
+function preparedDeliveryRecordFixture(overrides: Record<string, unknown> = {}) {
+  const base: Record<string, unknown> = { ...deliveryRecordFixture(overrides) };
+  delete base.reason;
+  return {
+    ...base,
+    status: 'prepared',
+    leaseOwner: '22222222-2222-4222-8222-222222222222',
+    leaseExpiresAt: '1970-01-01T00:00:02.000Z',
   };
 }

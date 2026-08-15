@@ -3,6 +3,14 @@ import { chmod, mkdir, open, readFile, rename, rm, writeFile } from 'node:fs/pro
 import { dirname } from 'node:path';
 import { z } from 'zod';
 import {
+  contactSchema,
+  MAX_CONTACTS,
+  normalizeContactAlias,
+  validateContact,
+  type Contact,
+  type ContactInput,
+} from '../domain/contacts.js';
+import {
   assertMatchingDeliveryRequestDigest,
   deliveryRecordSchema,
   MAX_TTL_MS,
@@ -14,6 +22,7 @@ import {
 import {
   endpointCandidateSchema,
   endpointIdSchema,
+  formatSessionAddress,
   validateEndpointId,
   validateEndpointCandidate,
 } from '../domain/endpoints.js';
@@ -57,23 +66,54 @@ export const localStateV2Schema = z
     deliveries: z.array(deliveryRecordSchema).max(10_000),
   })
   .superRefine((state, context) => {
-    const messageIds = new Set<string>();
-    for (const [index, delivery] of state.deliveries.entries()) {
-      if (messageIds.has(delivery.messageId)) {
+    addDuplicateDeliveryIssues(state.deliveries, context);
+  });
+
+export const localStateV3Schema = z
+  .object({
+    schemaVersion: z.literal(3),
+    endpoints: z.array(registeredEndpointSchema).max(MAX_REGISTERED_ENDPOINTS),
+    deliveries: z.array(deliveryRecordSchema).max(10_000),
+    contacts: z.array(contactSchema).max(MAX_CONTACTS),
+  })
+  .superRefine((state, context) => {
+    addDuplicateDeliveryIssues(state.deliveries, context);
+    const endpointIds = new Set(state.endpoints.map((endpoint) => endpoint.endpointId));
+    const aliases = new Set<string>();
+    const addresses = new Set<string>();
+    for (const [index, contact] of state.contacts.entries()) {
+      if (aliases.has(contact.alias)) {
         context.addIssue({
           code: 'custom',
-          message: 'Delivery message ids must be unique',
-          path: ['deliveries', index, 'messageId'],
+          message: 'Contact aliases must be unique',
+          path: ['contacts', index, 'alias'],
         });
       }
-      messageIds.add(delivery.messageId);
+      aliases.add(contact.alias);
+      if (!endpointIds.has(contact.endpointId)) {
+        context.addIssue({
+          code: 'custom',
+          message: 'Contact endpoint must exist in the private endpoint catalog',
+          path: ['contacts', index, 'endpointId'],
+        });
+      }
+      const address = `${contact.endpointId}:${contact.threadId}`;
+      if (addresses.has(address)) {
+        context.addIssue({
+          code: 'custom',
+          message: 'Contact addresses must be unique',
+          path: ['contacts', index, 'threadId'],
+        });
+      }
+      addresses.add(address);
     }
   });
 
 export type RegisteredEndpoint = z.infer<typeof registeredEndpointSchema>;
 export type LocalStateV1 = z.infer<typeof localStateV1Schema>;
 export type LocalStateV2 = z.infer<typeof localStateV2Schema>;
-export type LocalState = LocalStateV1 | LocalStateV2;
+export type LocalStateV3 = z.infer<typeof localStateV3Schema>;
+export type LocalState = LocalStateV1 | LocalStateV2 | LocalStateV3;
 
 export interface LocalStateStoreOptions {
   readonly now?: () => number;
@@ -167,7 +207,7 @@ export class LocalStateStore {
     return this.#withLock(async () => {
       const state = await this.#readUnlocked();
       if (
-        state.schemaVersion === 2 &&
+        state.schemaVersion !== 1 &&
         state.deliveries.some(
           (delivery) =>
             delivery.senderEndpointId === validatedEndpointId ||
@@ -175,6 +215,12 @@ export class LocalStateStore {
         )
       ) {
         throw new Error('Registered endpoint is referenced by a delivery receipt');
+      }
+      if (
+        state.schemaVersion === 3 &&
+        state.contacts.some((contact) => contact.endpointId === validatedEndpointId)
+      ) {
+        throw new Error('Registered endpoint is referenced by a contact');
       }
       const endpoints = state.endpoints.filter(
         (endpoint) => endpoint.endpointId !== validatedEndpointId,
@@ -187,11 +233,148 @@ export class LocalStateStore {
     });
   }
 
+  public async listContacts(): Promise<Contact[]> {
+    const state = await this.read();
+    return state.schemaVersion === 3 ? state.contacts : [];
+  }
+
+  public async getContact(alias: string): Promise<Contact | undefined> {
+    let normalizedAlias: string;
+    try {
+      normalizedAlias = normalizeContactAlias(alias);
+    } catch {
+      return undefined;
+    }
+    return (await this.listContacts()).find((contact) => contact.alias === normalizedAlias);
+  }
+
+  public async addContact(input: ContactInput): Promise<Contact> {
+    const contact = validateContact(input);
+    return this.#withLock(async () => {
+      const state = migrateToV3(await this.#readUnlocked());
+      if (!state.endpoints.some((endpoint) => endpoint.endpointId === contact.endpointId)) {
+        throw new Error('Contact endpoint is not registered in the private endpoint catalog');
+      }
+      const aliasMatch = state.contacts.find((candidate) => candidate.alias === contact.alias);
+      if (
+        aliasMatch !== undefined &&
+        (aliasMatch.endpointId !== contact.endpointId || aliasMatch.threadId !== contact.threadId)
+      ) {
+        throw new Error('Contact alias is already assigned to another session');
+      }
+      const addressMatch = state.contacts.find(
+        (candidate) =>
+          candidate.endpointId === contact.endpointId && candidate.threadId === contact.threadId,
+      );
+      if (addressMatch !== undefined && addressMatch.alias !== contact.alias) {
+        throw new Error('Session already has a different contact alias; rename it explicitly');
+      }
+      const contacts =
+        aliasMatch === undefined
+          ? [...state.contacts, contact]
+          : state.contacts.map((candidate) =>
+              candidate.alias === contact.alias ? contact : candidate,
+            );
+      await this.#writeUnlocked({ ...state, contacts });
+      return contact;
+    });
+  }
+
+  public async renameContact(alias: string, newAlias: string): Promise<Contact> {
+    const currentAlias = normalizeContactAlias(alias);
+    const normalizedNewAlias = normalizeContactAlias(newAlias);
+    return this.#withLock(async () => {
+      const state = migrateToV3(await this.#readUnlocked());
+      const contact = state.contacts.find((candidate) => candidate.alias === currentAlias);
+      if (contact === undefined) {
+        throw new Error('Contact alias was not found');
+      }
+      if (
+        currentAlias !== normalizedNewAlias &&
+        state.contacts.some((candidate) => candidate.alias === normalizedNewAlias)
+      ) {
+        throw new Error('Contact alias is already assigned to another session');
+      }
+      const renamed = { ...contact, alias: normalizedNewAlias };
+      await this.#writeUnlocked({
+        ...state,
+        contacts: state.contacts.map((candidate) =>
+          candidate.alias === currentAlias ? renamed : candidate,
+        ),
+      });
+      return renamed;
+    });
+  }
+
+  public async removeContact(alias: string): Promise<boolean> {
+    const normalizedAlias = normalizeContactAlias(alias);
+    return this.#withLock(async () => {
+      const state = migrateToV3(await this.#readUnlocked());
+      const contacts = state.contacts.filter((contact) => contact.alias !== normalizedAlias);
+      if (contacts.length === state.contacts.length) {
+        return false;
+      }
+      await this.#writeUnlocked({ ...state, contacts });
+      return true;
+    });
+  }
+
+  public async refreshContacts(
+    observations: readonly Omit<ContactInput, 'alias'>[],
+  ): Promise<void> {
+    const validated = observations.map((observation) => ({
+      endpointId: validateEndpointId(observation.endpointId),
+      threadId: validateThreadId(observation.threadId),
+      ...(observation.project === undefined
+        ? {}
+        : { project: validateNonBlankString(observation.project, 'Contact project') }),
+      ...(observation.displayLabel === undefined
+        ? {}
+        : { displayLabel: validateNonBlankString(observation.displayLabel, 'Contact label') }),
+      ...(observation.lastSeenAt === undefined
+        ? {}
+        : { lastSeenAt: z.iso.datetime().parse(observation.lastSeenAt) }),
+    }));
+    if (validated.length === 0) {
+      return;
+    }
+    const observationsByAddress = new Map<string, (typeof validated)[number]>();
+    for (const observation of validated) {
+      const address = formatSessionAddress(observation.endpointId, observation.threadId);
+      if (!observationsByAddress.has(address)) {
+        observationsByAddress.set(address, observation);
+      }
+    }
+    await this.#withLock(async () => {
+      const current = await this.#readUnlocked();
+      if (current.schemaVersion !== 3 || current.contacts.length === 0) {
+        return;
+      }
+      let changed = false;
+      const contacts = current.contacts.map((contact) => {
+        const observation = observationsByAddress.get(
+          formatSessionAddress(contact.endpointId, contact.threadId),
+        );
+        if (observation === undefined) {
+          return contact;
+        }
+        const refreshed = contactSchema.parse({ ...contact, ...observation });
+        if (JSON.stringify(refreshed) !== JSON.stringify(contact)) {
+          changed = true;
+        }
+        return refreshed;
+      });
+      if (changed) {
+        await this.#writeUnlocked({ ...current, contacts });
+      }
+    });
+  }
+
   public async reserveDelivery(input: ReserveDeliveryInput): Promise<DeliveryReservation> {
     const validated = validateReserveDeliveryInput(input);
     return this.#withLock(async () => {
       const current = await this.#readUnlocked();
-      const state: LocalStateV2 =
+      const state: LocalStateV2 | LocalStateV3 =
         current.schemaVersion === 1
           ? { schemaVersion: 2, endpoints: current.endpoints, deliveries: [] }
           : current;
@@ -286,7 +469,7 @@ export class LocalStateStore {
     }
     return this.#withLock(async () => {
       const state = await this.#readUnlocked();
-      if (state.schemaVersion !== 2) {
+      if (state.schemaVersion === 1) {
         throw new Error('Delivery reservation does not exist');
       }
       const index = state.deliveries.findIndex(
@@ -333,20 +516,26 @@ export class LocalStateStore {
       throw new Error('Local intercom state is not valid JSON');
     }
     const version = z.object({ schemaVersion: z.number() }).safeParse(parsed);
-    if (!version.success || ![1, 2].includes(version.data.schemaVersion)) {
+    if (!version.success || ![1, 2, 3].includes(version.data.schemaVersion)) {
       throw new Error('Unsupported local intercom state schema version');
     }
     const state =
       version.data.schemaVersion === 1
         ? localStateV1Schema.parse(parsed)
-        : localStateV2Schema.parse(parsed);
+        : version.data.schemaVersion === 2
+          ? localStateV2Schema.parse(parsed)
+          : localStateV3Schema.parse(parsed);
     await Promise.all(state.endpoints.map((endpoint) => validateRegisteredEndpoint(endpoint)));
     return state;
   }
 
   async #writeUnlocked(state: LocalState): Promise<void> {
     const validatedState =
-      state.schemaVersion === 1 ? localStateV1Schema.parse(state) : localStateV2Schema.parse(state);
+      state.schemaVersion === 1
+        ? localStateV1Schema.parse(state)
+        : state.schemaVersion === 2
+          ? localStateV2Schema.parse(state)
+          : localStateV3Schema.parse(state);
     const directory = dirname(this.#statePath);
     await mkdir(directory, { recursive: true, mode: 0o700 });
     await chmod(directory, 0o700);
@@ -554,13 +743,50 @@ function validateReserveDeliveryInput(input: ReserveDeliveryInput): ReserveDeliv
   };
 }
 
-function replaceDelivery(state: LocalStateV2, index: number, record: DeliveryRecord): LocalStateV2 {
+function replaceDelivery<T extends LocalStateV2 | LocalStateV3>(
+  state: T,
+  index: number,
+  record: DeliveryRecord,
+): T {
   return {
     ...state,
     deliveries: state.deliveries.map((delivery, candidateIndex) =>
       candidateIndex === index ? record : delivery,
     ),
-  };
+  } as T;
+}
+
+function migrateToV3(state: LocalState): LocalStateV3 {
+  if (state.schemaVersion === 3) {
+    return state;
+  }
+  if (state.schemaVersion === 2) {
+    return {
+      schemaVersion: 3,
+      endpoints: state.endpoints,
+      deliveries: state.deliveries,
+      contacts: [],
+    };
+  }
+  const v2: LocalStateV2 = { schemaVersion: 2, endpoints: state.endpoints, deliveries: [] };
+  return { schemaVersion: 3, endpoints: v2.endpoints, deliveries: v2.deliveries, contacts: [] };
+}
+
+function addDuplicateDeliveryIssues(
+  deliveries: readonly DeliveryRecord[],
+  context: z.RefinementCtx,
+): void {
+  const messageIds = new Set<string>();
+  for (const [index, delivery] of deliveries.entries()) {
+    if (messageIds.has(delivery.messageId)) {
+      context.addIssue({
+        code: 'custom',
+        message: 'Delivery message ids must be unique',
+        path: ['deliveries', index, 'messageId'],
+      });
+    }
+    messageIds.add(delivery.messageId);
+  }
 }
 
 function settleRecord(

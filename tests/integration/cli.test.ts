@@ -960,6 +960,465 @@ describe('CLI machine contract', () => {
   });
 });
 
+describe('CLI address book and reply workflow', () => {
+  it('persists contact add, rename, remove and resolves exact aliases across two endpoints', async () => {
+    const first = await createFakeServer({
+      threadStatus: 'idle',
+      threadListPages: [['thread-first']],
+      threadName: 'Shared reviewer',
+      threadCwd: '/test-workspaces/shared-project',
+    });
+    const second = await createFakeServer({
+      threadStatus: 'idle',
+      threadListPages: [['thread-second']],
+      threadName: 'Shared reviewer',
+      threadCwd: '/other/shared-project',
+    });
+    const firstEndpointId = (
+      JSON.parse((await runCli(['endpoints', 'add', first.socketPath, '--json'])).stdout) as {
+        endpointId: string;
+      }
+    ).endpointId;
+    const secondEndpointId = (
+      JSON.parse((await runCli(['endpoints', 'add', second.socketPath, '--json'])).stdout) as {
+        endpointId: string;
+      }
+    ).endpointId;
+
+    const added = JSON.parse(
+      (await runCli(['contacts', 'add', 'Reports', `${firstEndpointId}:thread-first`, '--json']))
+        .stdout,
+    ) as { contact: { alias: string; endpointId: string; threadId: string } };
+    expect(added.contact).toEqual({
+      alias: 'reports',
+      endpointId: firstEndpointId,
+      threadId: 'thread-first',
+      project: 'shared-project',
+      displayLabel: 'Shared reviewer',
+      lastSeenAt: '2026-08-06T07:06:40.000Z',
+    });
+    const humanAdd = await runCli([
+      'contacts',
+      'add',
+      'Second',
+      `${secondEndpointId}:thread-second`,
+    ]);
+    expect(humanAdd.stdout).toBe(`Added second as ${secondEndpointId}:thread-second.\n`);
+    expect(humanAdd.stdout).not.toContain(second.socketPath);
+    expect(humanAdd.stdout).not.toContain('/other/shared-project');
+
+    const whoOutput = (await runCli(['who', '--json'])).stdout;
+    const who = JSON.parse(whoOutput) as {
+      agents: Array<{ alias?: string; threadId: string; live: boolean }>;
+    };
+    expect(who.agents).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ alias: 'reports', threadId: 'thread-first', live: true }),
+        expect.objectContaining({ threadId: 'thread-second', live: true }),
+      ]),
+    );
+    expect(whoOutput).not.toContain(first.socketPath);
+    expect(whoOutput).not.toContain(second.socketPath);
+    expect(whoOutput).not.toContain('/test-workspaces/shared-project');
+    expect(whoOutput).not.toContain('/other/shared-project');
+    const humanWho = (await runCli(['who'])).stdout;
+    expect(humanWho).toContain('reports\tidle\tshared-project\tShared reviewer');
+    expect(humanWho).not.toContain(first.socketPath);
+    expect(humanWho).not.toContain('/test-workspaces/shared-project');
+
+    const exactFindOutput = (await runCli(['find', 'REPORTS', '--json'])).stdout;
+    expect(JSON.parse(exactFindOutput)).toMatchObject({
+      kind: 'one',
+      matches: [expect.objectContaining({ alias: 'reports', endpointId: firstEndpointId })],
+    });
+    expect(exactFindOutput).not.toContain(first.socketPath);
+    expect(exactFindOutput).not.toContain('/test-workspaces/shared-project');
+    expect((await runCli(['find', 'REPORTS'])).stdout).toBe(
+      `reports\t${firstEndpointId}:thread-first\n`,
+    );
+    const ambiguous = await rejectedCli(['find', 'shared-project', '--json']);
+    expect(JSON.parse(ambiguous.stdout)).toMatchObject({ kind: 'many' });
+    const humanAmbiguous = await rejectedCli(['find', 'shared-project']);
+    expect(humanAmbiguous.stdout).toMatch(/^Ambiguous: /);
+    expect(humanAmbiguous.stdout).toContain('reports');
+    expect(humanAmbiguous.stdout).toContain('second');
+    expect(humanAmbiguous.stdout).not.toContain(first.socketPath);
+    expect(humanAmbiguous.stdout).not.toContain('/test-workspaces/shared-project');
+
+    expect((await runCli(['contacts', 'rename', 'reports', 'Primary'])).stdout).toBe(
+      'Renamed contact to primary.\n',
+    );
+    expect(JSON.parse((await runCli(['find', 'PRIMARY', '--json'])).stdout)).toMatchObject({
+      kind: 'one',
+      matches: [expect.objectContaining({ alias: 'primary' })],
+    });
+    expect((await runCli(['contacts', 'remove', 'primary'])).stdout).toBe(
+      'Removed contact primary.\n',
+    );
+    expect(JSON.parse((await rejectedCli(['find', 'primary', '--json'])).stdout)).toMatchObject({
+      kind: 'none',
+    });
+    expectOnlyDiscoveryRequests();
+  });
+
+  it('keeps a known contact findable after its registered endpoint becomes stale', async () => {
+    const server = await createFakeServer({
+      threadStatus: 'idle',
+      threadListPages: [['thread-stale']],
+      threadCwd: '/test-workspaces/private-stale-project',
+    });
+    const endpointId = (
+      JSON.parse((await runCli(['endpoints', 'add', server.socketPath, '--json'])).stdout) as {
+        endpointId: string;
+      }
+    ).endpointId;
+    await runCli(['contacts', 'add', 'stale-agent', `${endpointId}:thread-stale`, '--json']);
+    server.requests.length = 0;
+    await server.close();
+    servers = servers.filter((candidate) => candidate !== server);
+
+    const whoOutput = (await runCli(['who', '--json'])).stdout;
+    expect(JSON.parse(whoOutput)).toMatchObject({
+      endpoints: expect.arrayContaining([
+        expect.objectContaining({ endpointId, status: 'unreachable' }),
+      ]),
+      agents: [
+        expect.objectContaining({
+          alias: 'stale-agent',
+          endpointId,
+          threadId: 'thread-stale',
+          live: false,
+        }),
+      ],
+    });
+    expect(whoOutput).not.toContain(server.socketPath);
+    expect(whoOutput).not.toContain('/test-workspaces/private-stale-project');
+    expect((await runCli(['who'])).stdout).toContain('stale-agent\tknown');
+
+    const findOutput = (await runCli(['find', 'STALE-AGENT', '--json'])).stdout;
+    expect(JSON.parse(findOutput)).toMatchObject({
+      kind: 'one',
+      matches: [expect.objectContaining({ alias: 'stale-agent', live: false })],
+    });
+    expect(findOutput).not.toContain(server.socketPath);
+    expect(server.requests).toEqual([]);
+  });
+
+  it('adds a contact for a live root-cwd session without persisting a blank project', async () => {
+    const server = await createFakeServer({
+      threadStatus: 'idle',
+      threadListPages: [['thread-root']],
+      threadCwd: '/',
+    });
+    const endpointId = (
+      JSON.parse((await runCli(['endpoints', 'add', server.socketPath, '--json'])).stdout) as {
+        endpointId: string;
+      }
+    ).endpointId;
+
+    const output = (
+      await runCli(['contacts', 'add', 'root-agent', `${endpointId}:thread-root`, '--json'])
+    ).stdout;
+
+    expect(JSON.parse(output)).toMatchObject({
+      contact: {
+        alias: 'root-agent',
+        endpointId,
+        threadId: 'thread-root',
+      },
+    });
+    expect(JSON.parse(output).contact).not.toHaveProperty('project');
+  });
+
+  it('reports metadata ambiguity when another endpoint match follows the global display limit', async () => {
+    const sharedThreadId = 'thread-find-beyond-global-limit';
+    const firstPages = Array.from({ length: 5 }, (_, page) =>
+      Array.from({ length: 100 }, (_, index) =>
+        page === 0 && index === 0 ? sharedThreadId : `thread-filler-${page}-${index}`,
+      ),
+    );
+    const first = await createFakeServer({
+      threadStatus: 'idle',
+      threadListPages: firstPages,
+    });
+    const second = await createFakeServer({
+      threadStatus: 'idle',
+      threadListPages: [[sharedThreadId]],
+    });
+    await runCli(['endpoints', 'add', first.socketPath, '--json']);
+    await runCli(['endpoints', 'add', second.socketPath, '--json']);
+    first.requests.length = 0;
+    second.requests.length = 0;
+
+    const result = await rejectedCli(['find', sharedThreadId, '--json']);
+
+    expect(JSON.parse(result.stdout)).toMatchObject({
+      kind: 'many',
+      matches: [
+        expect.objectContaining({ threadId: sharedThreadId }),
+        expect.objectContaining({ threadId: sharedThreadId }),
+      ],
+    });
+    expect(first.requests.filter((request) => request.method === 'thread/list')).toHaveLength(5);
+    expect(second.requests.filter((request) => request.method === 'thread/list')).toHaveLength(1);
+  });
+
+  it('rejects metadata search when the bounded endpoint scan cannot prove completeness', async () => {
+    const pages = Array.from({ length: 101 }, (_, index) => [`thread-page-${index}`]);
+    const server = await createFakeServer({ threadStatus: 'idle', threadListPages: pages });
+    await runCli(['endpoints', 'add', server.socketPath, '--json']);
+    server.requests.length = 0;
+
+    const result = await rejectedCli(['find', 'missing-agent', '--json']);
+
+    expect(result.stdout).toBe('');
+    expect(result.stderr).toContain('complete agent metadata search');
+    expect(server.requests.filter((request) => request.method === 'thread/list')).toHaveLength(100);
+  });
+
+  it('sends to an exact alias while resolving the source endpoint independently', async () => {
+    const target = await createFakeServer({
+      threadStatus: 'idle',
+      threadListPages: [['thread-target']],
+    });
+    const source = await createFakeServer({
+      threadStatus: 'idle',
+      threadListPages: [['thread-sender']],
+    });
+    const targetEndpointId = (
+      JSON.parse((await runCli(['endpoints', 'add', target.socketPath, '--json'])).stdout) as {
+        endpointId: string;
+      }
+    ).endpointId;
+    const sourceEndpointId = (
+      JSON.parse((await runCli(['endpoints', 'add', source.socketPath, '--json'])).stdout) as {
+        endpointId: string;
+      }
+    ).endpointId;
+    await runCli(['contacts', 'add', 'reviewer', `${targetEndpointId}:thread-target`, '--json']);
+    target.requests.length = 0;
+    source.requests.length = 0;
+    const messageId = randomUUID();
+    const sendArguments = [
+      'send',
+      'REVIEWER',
+      'test-only alias message',
+      '--from-thread',
+      'thread-sender',
+      '--from-endpoint',
+      sourceEndpointId,
+      '--message-id',
+      messageId,
+      '--json',
+    ];
+
+    const result = JSON.parse((await runCli(sendArguments)).stdout);
+
+    expect(result).toMatchObject({
+      status: 'delivered',
+      replyTo: { endpointId: sourceEndpointId, threadId: 'thread-sender' },
+      target: { endpointId: targetEndpointId, threadId: 'thread-target' },
+    });
+    expect(envelopeFromTurnRequest(target).target.endpointId).toBe(targetEndpointId);
+    expect(source.requests.some((request) => request.method.startsWith('turn/'))).toBe(false);
+    target.requests.length = 0;
+
+    expect(JSON.parse((await runCli(sendArguments)).stdout)).toMatchObject({
+      status: 'delivered',
+      messageId,
+    });
+    expect(target.requests.some((request) => request.method.startsWith('turn/'))).toBe(false);
+  });
+
+  it('authorizes reply by endpoint plus thread and routes to the original sender', async () => {
+    const source = await createFakeServer({
+      threadStatus: 'idle',
+      threadListPages: [['thread-sender', 'thread-target']],
+    });
+    const target = await createFakeServer({
+      threadStatus: 'idle',
+      threadListPages: [['thread-target', 'thread-other']],
+    });
+    const sourceEndpointId = (
+      JSON.parse((await runCli(['endpoints', 'add', source.socketPath, '--json'])).stdout) as {
+        endpointId: string;
+      }
+    ).endpointId;
+    const targetEndpointId = (
+      JSON.parse((await runCli(['endpoints', 'add', target.socketPath, '--json'])).stdout) as {
+        endpointId: string;
+      }
+    ).endpointId;
+    await runCli(['contacts', 'add', 'origin', `${sourceEndpointId}:thread-sender`, '--json']);
+    const originalMessageId = randomUUID();
+    const originalArguments = [
+      'send',
+      `${targetEndpointId}:thread-target`,
+      'test-only original message',
+      '--from-thread',
+      'thread-sender',
+      '--from-endpoint',
+      sourceEndpointId,
+      '--message-id',
+      originalMessageId,
+      '--json',
+    ];
+    await runCli(originalArguments);
+    const statePath = join(testCodexHome, 'agent-session-intercom', 'state.json');
+    const beforeRemoval = await readFile(statePath, 'utf8');
+    expect(
+      (await rejectedCli(['endpoints', 'remove', sourceEndpointId, '--json'])).stderr,
+    ).toContain('referenced');
+    expect(await readFile(statePath, 'utf8')).toBe(beforeRemoval);
+    expect(JSON.parse((await runCli(['find', 'ORIGIN', '--json'])).stdout)).toMatchObject({
+      kind: 'one',
+      matches: [expect.objectContaining({ endpointId: sourceEndpointId })],
+    });
+    source.requests.length = 0;
+    target.requests.length = 0;
+
+    expect(JSON.parse((await runCli(originalArguments)).stdout)).toMatchObject({
+      status: 'delivered',
+      messageId: originalMessageId,
+    });
+    expect(source.requests.some((request) => request.method.startsWith('turn/'))).toBe(false);
+    expect(target.requests.some((request) => request.method.startsWith('turn/'))).toBe(false);
+    source.requests.length = 0;
+    target.requests.length = 0;
+
+    const wrongEndpoint = await rejectedCli([
+      'reply',
+      originalMessageId,
+      'test-only unauthorized reply',
+      '--from-thread',
+      'thread-target',
+      '--from-endpoint',
+      sourceEndpointId,
+      '--json',
+    ]);
+    expect(wrongEndpoint.stderr).toContain('not the original delivery target');
+    expect(source.requests.some((request) => request.method.startsWith('turn/'))).toBe(false);
+    source.requests.length = 0;
+    target.requests.length = 0;
+
+    const wrongThread = await rejectedCli([
+      'reply',
+      originalMessageId,
+      'test-only unauthorized thread reply',
+      '--from-thread',
+      'thread-other',
+      '--from-endpoint',
+      targetEndpointId,
+      '--json',
+    ]);
+    expect(wrongThread.stderr).toContain('not the original delivery target');
+    expect(source.requests).toEqual([]);
+    expect(target.requests.some((request) => request.method.startsWith('turn/'))).toBe(false);
+    source.requests.length = 0;
+    target.requests.length = 0;
+
+    const replyMessageId = randomUUID();
+    const replyArguments = [
+      'reply',
+      originalMessageId,
+      'test-only authorized reply',
+      '--from-thread',
+      'thread-target',
+      '--from-endpoint',
+      targetEndpointId,
+      '--message-id',
+      replyMessageId,
+    ];
+    const replyOutput = (await runCli([...replyArguments, '--json'])).stdout;
+    const replyResult = JSON.parse(replyOutput);
+    expect(replyResult).toMatchObject({
+      status: 'delivered',
+      correlationId: originalMessageId,
+      sender: { address: { endpointId: targetEndpointId, threadId: 'thread-target' } },
+      target: { endpointId: sourceEndpointId, threadId: 'thread-sender' },
+    });
+    const envelope = envelopeFromTurnRequest(source);
+    expect(envelope.correlationId).toBe(originalMessageId);
+    expect(envelope.content.text).toBe('test-only authorized reply');
+    expect(target.requests.some((request) => request.method.startsWith('turn/'))).toBe(false);
+    expect(replyOutput).not.toContain(source.socketPath);
+    expect(replyOutput).not.toContain(target.socketPath);
+    expect(replyOutput).not.toContain('test-only original message');
+    expect(replyOutput).not.toContain('test-only authorized reply');
+    source.requests.length = 0;
+
+    const humanReply = (await runCli(replyArguments)).stdout;
+    expect(humanReply).toBe(`Reply ${replyMessageId} delivered after attempt 1.\n`);
+    expect(humanReply).not.toContain('test-only original message');
+    expect(humanReply).not.toContain('test-only authorized reply');
+    expect(humanReply).not.toContain(source.socketPath);
+    expect(source.requests.some((request) => request.method.startsWith('turn/'))).toBe(false);
+  });
+
+  it('rejects a forged stored reply endpoint id before opening the destination', async () => {
+    const source = await createFakeServer({
+      threadStatus: 'idle',
+      threadListPages: [['thread-sender']],
+    });
+    const target = await createFakeServer({
+      threadStatus: 'idle',
+      threadListPages: [['thread-target']],
+    });
+    const sourceEndpointId = (
+      JSON.parse((await runCli(['endpoints', 'add', source.socketPath, '--json'])).stdout) as {
+        endpointId: string;
+      }
+    ).endpointId;
+    const targetEndpointId = (
+      JSON.parse((await runCli(['endpoints', 'add', target.socketPath, '--json'])).stdout) as {
+        endpointId: string;
+      }
+    ).endpointId;
+    const originalMessageId = randomUUID();
+    await runCli([
+      'send',
+      `${targetEndpointId}:thread-target`,
+      'test-only original message',
+      '--from-thread',
+      'thread-sender',
+      '--from-endpoint',
+      sourceEndpointId,
+      '--message-id',
+      originalMessageId,
+      '--json',
+    ]);
+    const statePath = join(testCodexHome, 'agent-session-intercom', 'state.json');
+    const state = JSON.parse(await readFile(statePath, 'utf8')) as {
+      deliveries: Array<{ messageId: string; senderEndpointId: string }>;
+    };
+    const delivery = state.deliveries.find(
+      (candidate) => candidate.messageId === originalMessageId,
+    );
+    if (delivery === undefined) {
+      throw new Error('Test delivery record was not created');
+    }
+    delivery.senderEndpointId = 'ep_zzzzzzzzzzzzzzzzzzzzzz';
+    await writeFile(statePath, `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 });
+    source.requests.length = 0;
+    target.requests.length = 0;
+
+    const failure = await rejectedCli([
+      'reply',
+      originalMessageId,
+      'test-only forged route reply',
+      '--from-thread',
+      'thread-target',
+      '--from-endpoint',
+      targetEndpointId,
+      '--json',
+    ]);
+
+    expect(failure.stderr).toContain('unknown endpoint');
+    expect(source.requests).toEqual([]);
+    expect(target.requests.some((request) => request.method.startsWith('turn/'))).toBe(false);
+  });
+});
+
 function isolatedEnvironment(overrides: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
   const environment = { ...process.env };
   delete environment.NO_COLOR;

@@ -6,8 +6,9 @@ This document is the authoritative description of `agent-session-intercom`.
 
 The package is a client of an existing Codex app-server, not an agent runtime or service. It uses the
 app-server's JSON-RPC protocol over a WebSocket upgraded on a Unix socket. It never spawns `codex`, listens
-on a TCP port, or resumes through the Codex CLI. It persists a private local endpoint catalog and
-metadata-only delivery ledger; it does not copy transcripts or message bodies.
+on a TCP port, or resumes through the Codex CLI. It persists a private local endpoint catalog,
+metadata-only delivery ledger, and explicit contact aliases; it does not copy transcripts or message
+bodies.
 
 ## Components
 
@@ -25,7 +26,12 @@ metadata-only delivery ledger; it does not copy transcripts or message bodies.
 - `src/domain/envelope.ts` preserves the version-1 envelope and owns the endpoint-aware version-2 envelope.
 - `src/domain/delivery.ts` owns immutable request normalization, digesting, durable receipt invariants,
   result status, TTL, bounded retry policy, and the narrow ledger/error-classifier ports consumed by core.
-- `src/state/local-state.ts` owns the versioned endpoint registry and its lock-protected atomic updates.
+- `src/domain/contacts.ts` owns normalized aliases, canonical contact records, safe peer summaries, and
+  deterministic zero/one/many search results.
+- `src/state/local-state.ts` owns the endpoint registry, delivery ledger, contact address book, and their
+  lock-protected atomic updates.
+- `src/core/address-book.ts` combines safe live summaries with durable contacts and prepares descriptive
+  refresh observations without reading transcripts.
 - `src/core/discover-sessions.ts` collects, de-duplicates, and concurrently probes endpoint candidates.
 - `src/core/send-message.ts` chooses `turn/steer` or `turn/start` from the observed target state.
 - `src/core/reliable-delivery.ts` composes reservation, v2 envelope construction, classified dispatch,
@@ -33,6 +39,8 @@ metadata-only delivery ledger; it does not copy transcripts or message bodies.
   errors.
 - `src/core/resolve-source.ts` authorizes a sender as an endpoint-plus-thread address independently from
   target selection.
+- `src/core/reply-message.ts` authorizes endpoint-plus-thread reply identity and derives the original
+  sender target plus correlation id without transport or filesystem knowledge.
 - `src/cli.ts` converts human or agent commands into API calls and formats safe output.
 - `src/index.ts` is the public typed facade.
 
@@ -51,10 +59,10 @@ command input, and a private persistent registry. Paths are canonicalized and ha
 de-duplication. Custom filesystem paths cannot be enumerated safely; a successful explicit `--socket`
 connection or `endpoints add` makes one durable. Environment-only input remains ephemeral. Endpoint-only
 state starts as schema v1. The first delivery reservation migrates it atomically to schema v2, preserving
-endpoints and adding an empty delivery collection before the reservation. Both schemas reject unknown
-future versions without overwrite and use a user-private directory/file plus an ownership-checked lock and
-atomic replacement. Independent concurrent writers retain both changes; a stale lock is reclaimed only
-after its recorded process is no longer alive.
+endpoints and adding an empty delivery collection before the reservation. The first contact write migrates
+to schema v3. Every supported schema rejects unknown future versions without overwrite and uses a
+user-private directory/file plus an ownership-checked lock and atomic replacement. Independent concurrent
+writers retain both changes; a stale lock is reclaimed only after its recorded process is no longer alive.
 
 Discovery creates one client per candidate and bounds candidate count, concurrency, connection/request
 timeouts, and result count. A stale or unresponsive candidate produces a redacted unreachable result while
@@ -79,6 +87,28 @@ Version-2 reply addresses are `{ scheme: "codex-thread", endpointId, threadId }`
 resolved independently: an explicit source endpoint wins, otherwise `CODEX_THREAD_ID` must exist on exactly
 one reachable endpoint. Supplying `--from-thread` never guesses an endpoint. The address deliberately omits
 the machine-specific socket path; the private registry resolves the public endpoint id for a later reply.
+
+Contact state is schema v3. The first contact write chains v1 through an empty v2 ledger or preserves an
+existing complete v2 ledger, then adds an empty contact collection before the atomic write. Aliases are
+trimmed and case-normalized, and both alias and canonical endpoint-plus-thread address are unique. Adding a
+contact cannot rebind either identity; rename is a separate atomic operation. Live discovery refreshes only
+project basename, display label, and safe last-seen time for already-known contacts. `who` combines those
+contacts with bounded live summaries. `find` resolves a unique durable alias directly. For other metadata
+queries it scans each reachable endpoint independently through at most 100 pages and returns explicit
+zero/one/many safe matches only when every reachable scan completed. A cursor cycle, malformed/protocol
+failure, oversized page, or remaining cursor at the safety bound is indeterminate and fails rather than
+turning a partial catalog into false uniqueness or absence. Neither command calls `thread/read` or loads
+turns/transcripts.
+
+Contact refresh validates and indexes observations once by canonical endpoint-plus-thread address before
+acquiring the state lock. The locked transaction then performs one direct lookup per contact, so complete
+catalog size and contact count compose linearly rather than multiplying into a nested scan. Duplicate live
+observations preserve the first observed value, matching the earlier refresh semantics.
+
+Target resolution checks an exact contact alias before composite or bare-thread routing. The alias yields
+only a canonical endpoint id and thread id; the socket is resolved from the configured/private endpoint
+catalog. A stale contact therefore remains findable but delivery fails through the normal safe endpoint or
+connection error rather than trusting contact text as a path.
 
 ## Delivery state machine
 
@@ -112,6 +142,13 @@ is `unknown` and is never automatically retried. TTL is checked before every att
 The public terminal statuses are `delivered`, `rejected`, and `unknown`. Delivered means app-server
 acknowledgment only, not that the target agent completed the requested work.
 
+`reply` reads the original delivery receipt by message id, resolves the current sender independently, and
+requires its endpoint id and thread id to equal the original target. Explicit `--from-thread` plus
+`--from-endpoint` is a validated sender override, not an authorization bypass. The new target is the
+receipt's original sender address, resolved through the endpoint catalog; unknown or forged endpoint ids
+fail before destination connection. A reply has a new idempotency key, uses the original message id as its
+correlation id, and never copies original content.
+
 ## Message envelope
 
 The reliable model-visible text starts with `[agent-session-intercom/v2]` followed by a single JSON object.
@@ -133,6 +170,9 @@ attempt/status metadata, and safe app-server acceptance fields. They never persi
 messages, or socket paths. Every status retains both canonical addresses so a later reply can resolve the
 original sender and authorize the original target without reversing the digest.
 An endpoint referenced by any delivery record cannot be removed, preserving dedupe and reply integrity.
+Schema-v3 contacts add only normalized aliases, canonical addresses, project/display labels, and last-seen
+times. An endpoint referenced by a contact also cannot be removed; rejection leaves the complete state
+bytes unchanged.
 Human discovery output includes safe endpoint id/source/optional-label lines for unreachable candidates,
 including the all-unreachable case, so healthy session rows are visibly partial when necessary.
 
@@ -147,3 +187,8 @@ delivery tests distinguish correct `turn/steer` behavior from the superficially 
 `turn/start` behavior. They also exercise migration, digest mismatch, TTL, overload retry, lost
 acknowledgments, explicit unknown retry, concurrent reservations, and cross-endpoint reply addresses. The
 optional live smoke only lists sessions. Automated tests never write messages into real sessions.
+Address-book and reply integration uses the same isolated harness to prove multi-endpoint who/find,
+persistent rename/removal, completeness-aware metadata search beyond the ordinary 500-session display
+window, bounded-scan rejection, thresholded linear-time refresh over representative large sets, alias
+delivery, endpoint-plus-thread authorization, forged-id rejection, correlation, and retained
+contact/dedupe/reply behavior after referenced removal fails.

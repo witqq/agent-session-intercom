@@ -33,6 +33,12 @@
 - [ ] Explicit list/send remains usable with an observable non-persistence status when the endpoint registry
       is full.
 - [ ] Endpoint registry state is versioned, user-private, atomic, and safe under concurrent writers.
+- [ ] Contact aliases are normalized, unique, explicitly renamed, and never silently rebound.
+- [ ] `who` uses bounded summary discovery; non-alias `find` proves every reachable endpoint scan complete
+      or fails explicitly. Both reject ambiguity and never load transcript bodies.
+- [ ] Contact refresh indexes observations before locking and passes the representative large-set threshold.
+- [ ] Reply authorization compares endpoint plus thread and resolves its destination only through the
+      private endpoint catalog.
 - [ ] CLI output contains no credentials, raw transcript bodies, full home paths, or raw protocol frames.
 
 ## Package and documentation

@@ -55,3 +55,15 @@ turn acknowledgment, and assert failed initialize attempts leave no open fake-se
 tests inspect schema-v1 endpoint preservation, complete schema-v2 endpoint/thread receipt addresses,
 permissions, and referenced-endpoint removal. The fake also injects a malformed WebSocket frame to prove a
 connected transport failure becomes a typed phase-aware error instead of an uncaught process error.
+Address-book cases migrate v1/v2 state to v3, enforce unique aliases and canonical addresses, combine two
+fake endpoints in `who`, distinguish exact-alias resolution from project/title ambiguity, and prove rename
+and removal across separate CLI processes. Metadata-find cases place a duplicate beyond the ordinary global
+500-session display window and force a still-open cursor after the 100-page endpoint bound; they distinguish
+complete `many` from false uniqueness and bounded indeterminate failure from false absence. Reply cases
+compare endpoint plus thread, reject same-thread cross-endpoint and forged catalog ids before destination
+dispatch, inspect correlation in the delivered v2 envelope, and retain alias/dedupe/reply behavior after
+referenced endpoint removal is rejected.
+The state suite also refreshes 4,000 contacts against 40,000 observations with a one-second threshold. This
+representative bound fails a nested contacts-times-observations lookup while leaving substantial headroom
+for the indexed linear implementation. A separate duplicate-address case preserves the first observation's
+metadata, so an ordinary last-write-wins `Map.set` refactor cannot silently change refresh precedence.

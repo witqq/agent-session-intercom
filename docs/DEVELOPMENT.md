@@ -44,6 +44,11 @@ Session discovery always considers the default socket derived from `CODEX_HOME` 
 override. Custom endpoints enter it only after `endpoints add` or a successful explicit `--socket`
 connection.
 
+The private state schema is upgraded only by writes: endpoint-only state is v1, the first delivery write
+produces v2, and the first contact write chains to v3 while preserving endpoints and complete delivery
+records. Contact aliases are explicit durable identities; live discovery may refresh descriptive metadata
+but must never create, rebind, or rename one.
+
 No credential is required for the local Unix socket. Do not add secrets or machine-specific paths to the
 repository.
 
