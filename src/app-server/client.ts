@@ -1,6 +1,7 @@
 import WebSocket, { type RawData } from 'ws';
 import { z } from 'zod';
 import { validateNonBlankString, validatePositiveSafeInteger } from '../domain/primitives.js';
+import { PACKAGE_VERSION } from '../version.js';
 
 interface PendingRequest {
   readonly method: string;
@@ -74,7 +75,10 @@ export class AppServerClient {
       options.connectTimeoutMs ?? this.#requestTimeoutMs,
       'connectTimeoutMs',
     );
-    this.#clientVersion = validateNonBlankString(options.clientVersion ?? '0.1.0', 'clientVersion');
+    this.#clientVersion = validateNonBlankString(
+      options.clientVersion ?? PACKAGE_VERSION,
+      'clientVersion',
+    );
   }
 
   public async connect(): Promise<void> {

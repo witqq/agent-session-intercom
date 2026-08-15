@@ -43,6 +43,8 @@ bodies.
   sender target plus correlation id without transport or filesystem knowledge.
 - `src/cli.ts` converts human or agent commands into API calls and formats safe output.
 - `src/index.ts` is the public typed facade.
+- `src/version.ts` is the shared runtime version used by CLI output and app-server client metadata; package
+  checking requires it to agree with the release manifest.
 
 ## Connection lifecycle
 
@@ -157,6 +159,16 @@ correlation, sender identity and canonical address, canonical target and reply a
 Runtime validation requires the sender thread to match its canonical address before reservation, and the
 reply address to match that canonical sender address at the envelope boundary. Version 1 and its low-level
 API remain exported unchanged for existing callers.
+
+## Package boundary
+
+The public release is the unscoped `agent-session-intercom` package at version 1.0.0. Its manifest names the
+`witqq/agent-session-intercom` repository, MIT license, one executable, and one typed ESM export. `prepack`
+performs the strict build, while the package checker validates those fields and permits only built output,
+the manifest, license, README, and maintained user/developer documentation. Tests, state, workspaces,
+credentials, npm configuration, source maps outside `dist`, and local socket/home paths are not release
+inputs. Publication and registry verification use one inspected immutable tarball from the accepted commit;
+the directory is never repacked after review.
 
 ## Safety and observability
 

@@ -52,6 +52,7 @@ import {
   validatePositiveSafeInteger,
 } from './domain/primitives.js';
 import { LocalStateStore } from './state/local-state.js';
+import { PACKAGE_VERSION } from './version.js';
 
 interface OutputOptions {
   readonly json?: boolean;
@@ -114,7 +115,7 @@ function printValue(value: unknown, options: OutputOptions, human: string): void
 const program = new Command()
   .name('agent-session-intercom')
   .description('Communicate with agents in existing Codex app-server sessions')
-  .version('0.1.0')
+  .version(PACKAGE_VERSION)
   .exitOverride()
   .configureOutput({ writeErr: () => undefined });
 

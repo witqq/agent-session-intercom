@@ -1,10 +1,18 @@
 {
   "name": "agent-session-intercom",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "description": "CLI and typed API for messaging agents in existing Codex app-server sessions",
   "type": "module",
   "license": "MIT",
   "author": "witqq",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/witqq/agent-session-intercom.git"
+  },
+  "bugs": {
+    "url": "https://github.com/witqq/agent-session-intercom/issues"
+  },
+  "homepage": "https://github.com/witqq/agent-session-intercom#readme",
   "engines": {
     "node": ">=24.18.0"
   },
@@ -42,6 +50,7 @@
     "test:integration": "testfold integration",
     "pretest:live": "pnpm build",
     "test:live": "vitest run tests/live",
+    "prepack": "pnpm build",
     "pack:check": "node scripts/check-package.mjs",
     "verify": "pnpm typecheck && pnpm lint && pnpm format:check && pnpm test && pnpm pack:check",
     "prepare": "husky"

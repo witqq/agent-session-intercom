@@ -22,6 +22,8 @@ agent-session-intercom --help
 ```
 
 The CLI connects only to an existing Unix socket. Do not start an extra app-server as an implicit fallback.
+The local link is for source development only; release verification installs the published package into a
+fresh temporary npm prefix without this checkout or its `node_modules`.
 
 ## Configuration
 
@@ -57,7 +59,10 @@ repository.
 ```bash
 pnpm format
 pnpm verify
+pnpm pack:check
 ```
 
 `pnpm format` is explicit and mutating. Git hooks only check staged content and types; they never rewrite
-source. Tests must be run through the documented pnpm scripts described in `docs/TESTING.md`.
+source. `pnpm pack:check` runs the package prepack build, validates the 1.0.0 repository/license/bin/export
+metadata, and rejects files outside the distributable allowlist. Tests must be run through the documented
+pnpm scripts described in `docs/TESTING.md`.

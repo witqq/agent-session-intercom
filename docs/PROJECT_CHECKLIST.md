@@ -43,9 +43,16 @@
 
 ## Package and documentation
 
-- [ ] `pnpm pack:check` confirms the distributable file allowlist.
+- [ ] `pnpm pack:check` confirms version 1.0.0 metadata, executable/type exports, license, shared runtime
+      version, and the distributable file allowlist.
 - [ ] README, agent usage, API examples, and the authoritative architecture agree with the code.
 - [ ] No `.github/workflows`, Docker files, or publication automation were added.
+- [ ] One tarball from the clean accepted release commit was inspected and hashed; that exact path was
+      passed to `npm publish` without a rebuild or repack.
+- [ ] GitHub origin is `witqq/agent-session-intercom`, and npm registry SHA-1/SRI plus repository metadata
+      match the inspected tarball and accepted revision.
+- [ ] A fresh temporary npm prefix installs `agent-session-intercom@1.0.0` from the registry and verifies
+      version/help without `npm link` or a real-session message.
 
 ## Git hygiene
 

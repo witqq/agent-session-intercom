@@ -42,6 +42,28 @@ describe('existing Codex app-server transport', () => {
       'initialized',
       'thread/list',
     ]);
+    expect(server.requests[0]?.params).toMatchObject({
+      clientInfo: {
+        name: 'agent_session_intercom',
+        title: 'Agent Session Intercom',
+        version: '1.0.0',
+      },
+    });
+    await client.close();
+  });
+
+  it('sends an explicit client version override in the initialize request', async () => {
+    server = await startFakeAppServer({ threadStatus: 'idle' });
+    const client = new AppServerClient({
+      socketPath: server.socketPath,
+      clientVersion: 'test-caller-version',
+    });
+
+    await client.connect();
+
+    expect(server.requests[0]?.params).toMatchObject({
+      clientInfo: { version: 'test-caller-version' },
+    });
     await client.close();
   });
 

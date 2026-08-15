@@ -29,6 +29,14 @@ afterEach(async () => {
 });
 
 describe('CLI machine contract', () => {
+  it('reports the public release version without contacting an app-server', async () => {
+    const { stdout, stderr } = await runCli(['--version']);
+
+    expect(stdout).toBe('1.0.0\n');
+    expect(stderr).toBe('');
+    expect(servers).toEqual([]);
+  });
+
   it.each(['--json', '--ndjson'])(
     'emits a versioned redacted session result for %s',
     async (mode) => {

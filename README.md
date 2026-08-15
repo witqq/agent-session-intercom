@@ -7,17 +7,19 @@ it does not start Codex or create a parallel resumed CLI session.
 ## Requirements
 
 - Node.js 24.18 or newer
-- pnpm 11.21
 - a running Codex app-server with its Unix control socket enabled
 
-## Local installation
+## Installation
 
 ```bash
-pnpm install
-pnpm build
-npm link
+npm install --global agent-session-intercom@1.0.0
+agent-session-intercom --version
 agent-session-intercom --help
 ```
+
+Source development uses pnpm 11.21 and an optional local link; see
+[docs/DEVELOPMENT.md](docs/DEVELOPMENT.md). Registry installation does not require the project checkout or
+its `node_modules`.
 
 Session discovery checks the default control socket under `CODEX_HOME`, an optional
 `CODEX_APP_SERVER_SOCKET`, and previously registered custom sockets. Pass `--socket <path>` for a
@@ -274,10 +276,10 @@ bodies, and absolute home paths are not emitted by default.
 
 ## Troubleshooting
 
-### Command not found after `npm link`
+### Command not found after installation
 
-Use Node.js 24.18 or newer and run `npm link` from this project with that Node version active. Confirm that
-the active npm global bin directory is in `PATH`, then run `agent-session-intercom --version`.
+Use Node.js 24.18 or newer. Confirm that the active npm global bin directory is in `PATH`, then reinstall
+`agent-session-intercom@1.0.0` and run `agent-session-intercom --version`.
 
 ### Cannot connect to the Unix socket
 

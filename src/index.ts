@@ -152,3 +152,4 @@ export {
   type SendMessageInput,
   type SendMessageResult,
 } from './core/send-message.js';
+export { PACKAGE_VERSION } from './version.js';

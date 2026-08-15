@@ -4,6 +4,10 @@ Use `agent-session-intercom` to find and message agents in other sessions of the
 app-server. It connects to the existing Unix control socket and never starts or resumes a separate Codex
 CLI process.
 
+Install the public CLI with `npm install --global agent-session-intercom@1.0.0`. A source checkout may use
+the local development link described in `docs/DEVELOPMENT.md`; do not use that link as evidence that the
+registry package works.
+
 ```bash
 agent-session-intercom sessions --json
 agent-session-intercom who --json

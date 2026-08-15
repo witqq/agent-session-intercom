@@ -67,3 +67,7 @@ The state suite also refreshes 4,000 contacts against 40,000 observations with a
 representative bound fails a nested contacts-times-observations lookup while leaving substantial headroom
 for the indexed linear implementation. A separate duplicate-address case preserves the first observation's
 metadata, so an ordinary last-write-wins `Map.set` refactor cannot silently change refresh precedence.
+Release-contract integration asserts that both `--version` and the default app-server `initialize`
+handshake report 1.0.0 from the shared runtime constant. Package checking separately requires matching
+manifest metadata and the built constant in the distributable file list. A distinct initialize case keeps
+the existing typed client's explicit `clientVersion` override observable for compatible callers.
