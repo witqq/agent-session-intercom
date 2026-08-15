@@ -7,7 +7,8 @@ These rules augment the global agent instructions and define contracts specific 
 
 - Connect to an already-running Codex app-server. Never spawn `codex`, resume a session through a new
   CLI process, expose a TCP listener, or broadcast implicitly.
-- Treat a Codex thread id as the address. Reject ambiguous target selection.
+- Treat endpoint id plus Codex thread id as the canonical address. A bare thread id is usable only when
+  complete bounded membership proves one reachable endpoint; reject ambiguous or indeterminate selection.
 - Every sent message must use the versioned intercom envelope with sender metadata and an explicit reply
   address. Do not add an unwrapped send path.
 - Keep human output concise and keep JSON/NDJSON output stable, structured, and free of credentials,

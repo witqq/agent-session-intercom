@@ -170,54 +170,36 @@ callers; reliable delivery uses version 2.
 ```ts
 import {
   AppServerClient,
-  buildPeerSummaries,
   classifyAppServerDispatchError,
-  collectEndpointCandidates,
-  contactObservations,
-  discoverCompleteSessions,
-  discoverSessions,
   deliverReliably,
   dispatchSerializedMessage,
-  listThreads,
   loadEnvironment,
   LocalStateStore,
   resolveSource,
   resolveTarget,
-  scanThreadCatalog,
   serializeEnvelopeV2,
-  sendMessage,
 } from 'agent-session-intercom';
-
-const client = new AppServerClient({ socketPath });
-await client.connect();
-const sessions = await listThreads(client, { limit: 20 });
-await sendMessage(client, {
-  targetThreadId: sessions[0].id,
-  text: 'Ping',
-  sender: {
-    kind: 'codex-agent',
-    threadId: senderThreadId,
-    project: { name: 'source-project' },
-  },
-});
-await client.close();
 
 const environment = loadEnvironment();
 const store = new LocalStateStore(environment.statePath);
-const candidates = await collectEndpointCandidates({ environment, store });
-const discovered = await discoverSessions({ candidates, store, limit: 20 });
-await store.refreshContacts(contactObservations(discovered));
-const peers = buildPeerSummaries(discovered, await store.listContacts());
-const firstSession = discovered.flatMap((endpoint) => endpoint.sessions)[0];
-if (firstSession === undefined) throw new Error('No session is reachable');
+const targetInput = process.argv[2];
+if (targetInput === undefined) {
+  throw new Error('Pass a contact alias, thread id, or endpointId:threadId as argv[2]');
+}
+if (environment.senderThreadId === undefined) {
+  throw new Error('Run inside Codex or set CODEX_THREAD_ID');
+}
+
 const target = await resolveTarget({
-  address: firstSession.address,
+  address: targetInput,
   environment,
   store,
 });
-if (environment.senderThreadId === undefined) throw new Error('No Codex sender thread');
 const source = await resolveSource({
   sourceThreadId: environment.senderThreadId,
+  ...(environment.sourceEndpointId === undefined
+    ? {}
+    : { sourceEndpointId: environment.sourceEndpointId }),
   allowEndpointInference: true,
   environment,
   store,
@@ -253,7 +235,8 @@ const delivery = await deliverReliably({
     }
   },
 });
-console.log(delivery.status, peers.length);
+console.log(delivery);
+process.exitCode = delivery.status === 'delivered' ? 0 : 1;
 ```
 
 The low-level version-1 `sendMessage` API remains available for compatible callers that already selected a
@@ -269,10 +252,10 @@ contracts to typed callers. Durable schema v3 adds contacts without changing v1/
 and errors go to stderr, and a failed command exits nonzero. Raw WebSocket frames, credentials, transcript
 bodies, and absolute home paths are not emitted by default.
 
-| Exit code | Meaning                                                                                                                   |
-| --------- | ------------------------------------------------------------------------------------------------------------------------- |
-| `0`       | Listing succeeded, or delivery status is `delivered`.                                                                     |
-| `1`       | Delivery status is `rejected`/`unknown`, or validation/connection failed. Delivery results use stdout; errors use stderr. |
+| Exit code | Meaning                                                                                                                                                                                                                            |
+| --------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `0`       | The command succeeded. For `send` and `reply`, this requires delivery status `delivered`; for `find`, it requires exactly one match. Successful listing, `who`, contact mutation, and endpoint management also exit zero.          |
+| `1`       | The command did not succeed. This includes delivery status `rejected` or `unknown`, `find` with `none` or `many`, and validation, state, discovery, or connection errors. Structured results use stdout; thrown errors use stderr. |
 
 ## Troubleshooting
 
