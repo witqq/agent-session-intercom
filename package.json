@@ -52,7 +52,7 @@
     "test:live": "vitest run tests/live",
     "prepack": "pnpm build",
     "pack:check": "node scripts/check-package.mjs",
-    "verify": "pnpm typecheck && pnpm lint && pnpm format:check && pnpm test && pnpm pack:check",
+    "verify": "pnpm typecheck && pnpm lint && pnpm format:check && pnpm pack:check && pnpm --config.enable-pre-post-scripts=false test",
     "prepare": "husky"
   },
   "dependencies": {
