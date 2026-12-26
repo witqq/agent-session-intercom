@@ -59,10 +59,10 @@ repository.
 ```bash
 pnpm format
 pnpm verify
-pnpm pack:check
 ```
 
 `pnpm format` is explicit and mutating. Git hooks only check staged content and types; they never rewrite
-source. `pnpm pack:check` runs the package prepack build, validates the 1.0.0 repository/license/bin/export
+source. `pnpm verify` runs `pnpm pack:check` and reuses its build for the tests. Standalone tests still
+build first. `pnpm pack:check` runs the package prepack build, validates the 1.0.0 repository/license/bin/export
 metadata, and rejects files outside the distributable allowlist. Tests must be run through the documented
 pnpm scripts described in `docs/TESTING.md`.
