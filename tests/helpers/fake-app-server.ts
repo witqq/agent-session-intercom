@@ -31,6 +31,7 @@ export interface FakeAppServerOptions {
   readonly threadName?: string;
   readonly threadCwd?: string;
   readonly initializeGate?: Promise<void>;
+  readonly responseGates?: Readonly<Record<string, Promise<void>>>;
   readonly onRequest?: (request: RecordedRequest) => void;
   readonly onConnectionChange?: (change: 1 | -1) => void;
   readonly additionalThreadIds?: readonly string[];
@@ -75,6 +76,10 @@ export async function startFakeAppServer(options: FakeAppServerOptions): Promise
       methodCallCounts.set(request.method, methodCallCount + 1);
       if (request.method === 'initialize' && options.initializeGate !== undefined) {
         await options.initializeGate;
+      }
+      const responseGate = options.responseGates?.[request.method];
+      if (responseGate !== undefined) {
+        await responseGate;
       }
       const behavior = options.scriptedResponses?.[request.method]?.[methodCallCount] ?? 'success';
       if (behavior === 'drop') {

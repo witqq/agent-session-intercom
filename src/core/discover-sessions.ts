@@ -211,7 +211,7 @@ async function probeCandidate(
 ): Promise<EndpointDiscoveryResult> {
   const client = new AppServerClient({
     socketPath: candidate.socketPath,
-    requestTimeoutMs: Math.min(options.requestTimeoutMs, options.discoveryTimeoutMs),
+    requestTimeoutMs: options.requestTimeoutMs,
     connectTimeoutMs: options.discoveryTimeoutMs,
   });
   try {
@@ -255,7 +255,7 @@ async function probeCompleteCandidate(
 ): Promise<EndpointDiscoveryResult> {
   const client = new AppServerClient({
     socketPath: candidate.socketPath,
-    requestTimeoutMs: Math.min(options.requestTimeoutMs, options.discoveryTimeoutMs),
+    requestTimeoutMs: options.requestTimeoutMs,
     connectTimeoutMs: options.discoveryTimeoutMs,
   });
   try {

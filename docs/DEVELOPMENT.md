@@ -34,9 +34,11 @@ Production source reads environment variables only in `src/config/environment.ts
 - `CODEX_THREAD_ID`: current Codex thread, used automatically as sender identity and reply address.
 - `AGENT_SESSION_INTERCOM_SOURCE_ENDPOINT`: stable endpoint id for `CODEX_THREAD_ID` when automatic source
   discovery would be ambiguous.
-- `AGENT_SESSION_INTERCOM_TIMEOUT_MS`: positive JSON-RPC request timeout in milliseconds.
-- `AGENT_SESSION_INTERCOM_DISCOVERY_TIMEOUT_MS`: positive per-endpoint discovery connection/request
-  timeout; default `2000`.
+- `AGENT_SESSION_INTERCOM_TIMEOUT_MS`: positive JSON-RPC request timeout in milliseconds; default
+  `20000`. This budget applies to each `thread/list` page after the endpoint connects.
+- `AGENT_SESSION_INTERCOM_DISCOVERY_TIMEOUT_MS`: positive per-endpoint discovery connection and
+  initialize-handshake timeout; default `2000`. It does not shorten the request budget for a healthy
+  connected endpoint.
 - `AGENT_SESSION_INTERCOM_DISCOVERY_CONCURRENCY`: concurrent endpoint probe limit from 1 through 16;
   default `4`.
 

@@ -129,13 +129,17 @@ export class AppServerClient {
     });
 
     try {
-      await this.request('initialize', {
-        clientInfo: {
-          name: 'agent_session_intercom',
-          title: 'Agent Session Intercom',
-          version: this.#clientVersion,
+      await this.#request(
+        'initialize',
+        {
+          clientInfo: {
+            name: 'agent_session_intercom',
+            title: 'Agent Session Intercom',
+            version: this.#clientVersion,
+          },
         },
-      });
+        Math.min(this.#requestTimeoutMs, this.#connectTimeoutMs),
+      );
       this.notify('initialized', {});
     } catch (error) {
       await this.close();
@@ -144,6 +148,10 @@ export class AppServerClient {
   }
 
   public request(method: string, params: unknown): Promise<unknown> {
+    return this.#request(method, params, this.#requestTimeoutMs);
+  }
+
+  #request(method: string, params: unknown, timeoutMs: number): Promise<unknown> {
     const socket = this.#requireOpenSocket();
     const id = this.#nextRequestId;
     this.#nextRequestId += 1;
@@ -154,7 +162,7 @@ export class AppServerClient {
         reject(
           new AppServerRequestError(method, pending.dispatched ? 'post-dispatch' : 'pre-dispatch'),
         );
-      }, this.#requestTimeoutMs);
+      }, timeoutMs);
       timeout.unref();
       const pending: PendingRequest = { method, resolve, reject, timeout, dispatched: false };
       this.#pending.set(id, pending);

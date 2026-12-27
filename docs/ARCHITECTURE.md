@@ -53,6 +53,10 @@ The client connects to `ws+unix://<socket>:/rpc` with WebSocket compression disa
 local numeric id and a bounded timeout. Responses are correlated by id; notifications are ignored unless
 a future public subscription API explicitly handles them. If the initialize handshake fails after the
 socket opens, the client closes that partial connection before returning the error.
+The connection timeout bounds both opening the socket and the initialize request; the handshake uses
+the smaller of the connection and request budgets. After initialization, requests use the configured
+request timeout independently of the connection timeout. Discovery therefore retains its short
+connection/handshake budget without shortening requests to an already-connected healthy endpoint.
 
 ## Discovery and addressing
 

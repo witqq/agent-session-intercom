@@ -143,7 +143,7 @@ export async function inspectThreadMembership(
       }
       const client = new AppServerClient({
         socketPath: candidate.socketPath,
-        requestTimeoutMs: Math.min(environment.requestTimeoutMs, environment.discoveryTimeoutMs),
+        requestTimeoutMs: environment.requestTimeoutMs,
         connectTimeoutMs: environment.discoveryTimeoutMs,
       });
       try {
