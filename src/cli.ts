@@ -4,7 +4,7 @@ import { Command, CommanderError, Option } from 'commander';
 import { AppServerClient } from './app-server/client.js';
 import { classifyAppServerDispatchError } from './app-server/delivery-errors.js';
 import { validateThreadListLimit } from './app-server/threads.js';
-import { loadEnvironment } from './config/environment.js';
+import { loadEnvironment, type EnvironmentConfig } from './config/environment.js';
 import {
   buildPeerSummaries,
   contactObservation,
@@ -25,13 +25,19 @@ import {
 import { deliverReliably } from './core/reliable-delivery.js';
 import { prepareReplyDelivery } from './core/reply-message.js';
 import { resolveSource } from './core/resolve-source.js';
-import { dispatchSerializedMessage } from './core/send-message.js';
+import { createPairedDispatcher, dispatchSerializedMessage } from './core/send-message.js';
 import {
   inspectThreadMembership,
+  lookupTargetAddress,
   resolveEndpointById,
   resolveTarget,
 } from './core/resolve-target.js';
-import { findPeers, normalizeContactAlias, type FindPeersResult } from './domain/contacts.js';
+import {
+  assertUsableAlias,
+  findPeers,
+  normalizeContactAlias,
+  type FindPeersResult,
+} from './domain/contacts.js';
 import {
   assertMatchingDeliveryRequestDigest,
   deliveryRequestDigest,
@@ -40,10 +46,10 @@ import {
   validateMessageId,
   validateRetryPolicy,
 } from './domain/delivery.js';
-import { serializeEnvelopeV2 } from './domain/envelope.js';
+import { serializeEnvelopeV2, type IntercomEnvelopeV2 } from './domain/envelope.js';
 import {
   createEndpointCandidate,
-  parseSessionAddress,
+  type EndpointCandidate,
   validateEndpointId,
 } from './domain/endpoints.js';
 import {
@@ -98,6 +104,29 @@ interface ReplyOptions extends SendOptions {}
 
 type EndpointOutputOptions = OutputOptions;
 
+function createDispatch(
+  environment: EnvironmentConfig,
+  endpoint: EndpointCandidate,
+  onConnected?: () => Promise<void>,
+) {
+  const dispatch = environment.peerSocketPath
+    ? createPairedDispatcher()
+    : dispatchSerializedMessage;
+  return async (envelope: IntercomEnvelopeV2) => {
+    const client = new AppServerClient({
+      socketPath: endpoint.socketPath,
+      requestTimeoutMs: environment.requestTimeoutMs,
+    });
+    try {
+      await client.connect();
+      await onConnected?.();
+      return await dispatch(client, envelope.target.threadId, serializeEnvelopeV2(envelope));
+    } finally {
+      await client.close();
+    }
+  };
+}
+
 function assertOutputMode(options: OutputOptions): void {
   if (options.json === true && options.ndjson === true) {
     throw new Error('--json and --ndjson are mutually exclusive');
@@ -114,7 +143,9 @@ function printValue(value: unknown, options: OutputOptions, human: string): void
 
 const program = new Command()
   .name('agent-session-intercom')
-  .description('Communicate with agents in existing Codex app-server sessions')
+  .description(
+    'Use who --json to find a live address, send to endpointId:threadId, or reply by messageId',
+  )
   .version(PACKAGE_VERSION)
   .exitOverride()
   .configureOutput({ writeErr: () => undefined });
@@ -158,6 +189,7 @@ program
       version: 1,
       endpoints: endpoints.map((endpoint) => ({
         endpointId: endpoint.endpointId,
+        profile: endpoint.profile,
         source: endpoint.source,
         status: endpoint.status,
         ...(endpoint.label === undefined ? {} : { label: endpoint.label }),
@@ -168,6 +200,7 @@ program
           endpointId: session.endpointId,
           address: session.address,
           threadId: session.thread.id,
+          parentThreadId: session.thread.parentThreadId,
           name: session.thread.name ?? null,
           project: sessionProjectName(session.thread),
           status: session.thread.status.type,
@@ -196,8 +229,10 @@ program
 
 program
   .command('send')
-  .description('Send one addressed message to a Codex session')
-  .argument('<target>', 'target thread id or endpoint-aware session address')
+  .description(
+    'Send one message. CODEX_THREAD_ID identifies the sender and receives replies. Do not resend an unknown delivery.',
+  )
+  .argument('<target>', 'endpointId:threadId from who --json, contact alias or unique thread id')
   .argument('<message>', 'message text')
   .option('--from-thread <thread-id>', 'override sender thread id and reply address')
   .option('--from-endpoint <endpoint-id>', 'canonical sender app-server endpoint id')
@@ -244,8 +279,7 @@ program
     const sourceEndpointId = options.fromEndpoint ?? environment.sourceEndpointId;
     const existingDelivery = await store.getDelivery(messageId);
     if (existingDelivery !== undefined) {
-      const contactTarget = await store.getContact(target);
-      const parsedTarget = parseSessionAddress(target);
+      const parsedTarget = await lookupTargetAddress(target, store);
       const explicitTargetEndpoint =
         options.socket === undefined
           ? undefined
@@ -265,11 +299,10 @@ program
         target: {
           scheme: 'codex-thread',
           endpointId:
-            contactTarget?.endpointId ??
             parsedTarget?.endpointId ??
             explicitTargetEndpoint?.endpointId ??
             existingDelivery.targetEndpointId,
-          threadId: contactTarget?.threadId ?? parsedTarget?.threadId ?? target,
+          threadId: parsedTarget?.threadId ?? target,
         },
         text: validatedMessage,
         ttlMs,
@@ -317,25 +350,11 @@ program
       retryUnknown: options.retryUnknown ?? false,
       retryPolicy,
       classifyDispatchError: classifyAppServerDispatchError,
-      dispatch: async (envelope) => {
-        const client = new AppServerClient({
-          socketPath: resolvedTarget.endpoint.socketPath,
-          requestTimeoutMs: environment.requestTimeoutMs,
-        });
-        await client.connect();
-        try {
-          if (options.socket !== undefined && endpointRegistration === undefined) {
-            endpointRegistration = await registerEndpointIfCapacity(store, resolvedTarget.endpoint);
-          }
-          return await dispatchSerializedMessage(
-            client,
-            resolvedTarget.threadId,
-            serializeEnvelopeV2(envelope),
-          );
-        } finally {
-          await client.close();
+      dispatch: createDispatch(environment, resolvedTarget.endpoint, async () => {
+        if (options.socket !== undefined && endpointRegistration === undefined) {
+          endpointRegistration = await registerEndpointIfCapacity(store, resolvedTarget.endpoint);
         }
-      },
+      }),
     });
     const output = {
       ...result,
@@ -364,7 +383,9 @@ program
 
 program
   .command('who')
-  .description('List live agents and their stable contact aliases')
+  .description(
+    'Match endpointId to endpoints[].profile (current or peer). Check active or idle status. A null parentThreadId means a top-level session. Match your threadId to CODEX_THREAD_ID.',
+  )
   .addOption(new Option('--limit <count>', 'maximum live sessions to return').default('500'))
   .option('--json', 'emit one JSON result')
   .option('--ndjson', 'emit a JSON line')
@@ -380,21 +401,35 @@ program
       discoveryTimeoutMs: environment.discoveryTimeoutMs,
       concurrency: environment.discoveryConcurrency,
     });
-    await store.refreshContacts(contactObservations(endpoints));
-    const agents = buildPeerSummaries(endpoints, await store.listContacts());
+    const available = endpoints.map((endpoint) =>
+      environment.peerSocketPath
+        ? {
+            ...endpoint,
+            sessions: endpoint.sessions.filter(({ thread }) =>
+              ['active', 'idle'].includes(thread.status.type),
+            ),
+          }
+        : endpoint,
+    );
+    await store.refreshContacts(contactObservations(available));
+    const agents = buildPeerSummaries(available, await store.listContacts());
     const result = {
       type: 'agent-list',
       version: 1,
       endpoints: endpoints.map((endpoint) => ({
         endpointId: endpoint.endpointId,
+        profile: endpoint.profile,
         status: endpoint.status,
         ...(endpoint.label === undefined ? {} : { label: endpoint.label }),
       })),
       agents,
     };
     const endpointLines = result.endpoints
-      .filter((endpoint) => endpoint.status === 'unreachable')
-      .map((endpoint) => `Endpoint ${endpoint.endpointId}\tunreachable`);
+      .filter((endpoint) => endpoint.profile || endpoint.status === 'unreachable')
+      .map(
+        (endpoint) =>
+          `Endpoint ${endpoint.endpointId}\t${endpoint.status}${endpoint.profile ? `\t${endpoint.profile}` : ''}`,
+      );
     const agentLines = agents.map(
       (agent) =>
         `${agent.alias ?? agent.address}\t${agent.live ? (agent.status ?? 'live') : 'known'}\t${agent.project ?? '-'}\t${agent.displayLabel ?? '-'}`,
@@ -463,6 +498,7 @@ contactsCommand
   .option('--ndjson', 'emit a JSON line')
   .action(async (alias: string, target: string, options: ContactAddOptions) => {
     assertOutputMode(options);
+    assertUsableAlias(normalizeContactAlias(alias));
     const environment = loadEnvironment();
     const store = new LocalStateStore(environment.statePath);
     const resolved = await resolveTarget({
@@ -501,6 +537,7 @@ contactsCommand
   .option('--ndjson', 'emit a JSON line')
   .action(async (alias: string, newAlias: string, options: OutputOptions) => {
     assertOutputMode(options);
+    assertUsableAlias(normalizeContactAlias(newAlias));
     const environment = loadEnvironment();
     const contact = await new LocalStateStore(environment.statePath).renameContact(alias, newAlias);
     const result = { type: 'contact-renamed', version: 1, contact };
@@ -527,7 +564,7 @@ contactsCommand
 program
   .command('reply')
   .description('Reply to the original sender of a recorded intercom delivery')
-  .argument('<original-message-id>', 'message id of the original delivery')
+  .argument('<original-message-id>', 'messageId from the incoming [agent-session-intercom/v2] JSON')
   .argument('<message>', 'reply text')
   .option('--from-thread <thread-id>', 'override sender thread id')
   .option('--from-endpoint <endpoint-id>', 'canonical sender app-server endpoint id')
@@ -628,22 +665,7 @@ program
       retryUnknown: options.retryUnknown ?? false,
       retryPolicy,
       classifyDispatchError: classifyAppServerDispatchError,
-      dispatch: async (envelope) => {
-        const client = new AppServerClient({
-          socketPath: targetEndpoint.socketPath,
-          requestTimeoutMs: environment.requestTimeoutMs,
-        });
-        await client.connect();
-        try {
-          return await dispatchSerializedMessage(
-            client,
-            reply.target.threadId,
-            serializeEnvelopeV2(envelope),
-          );
-        } finally {
-          await client.close();
-        }
-      },
+      dispatch: createDispatch(environment, targetEndpoint),
     });
     const output = {
       ...result,

@@ -13,6 +13,9 @@ const requestSchema = z.object({
 
 export type RecordedRequest = z.infer<typeof requestSchema>;
 
+type ScriptedResponse =
+  'success' | 'drop' | { readonly errorCode: number } | { readonly result: unknown };
+
 export interface FakeAppServer {
   readonly socketPath: string;
   readonly requests: RecordedRequest[];
@@ -27,7 +30,9 @@ export interface FakeAppServerOptions {
   readonly invalidResultMethod?: string;
   readonly responseDelayMs?: number;
   readonly threadId?: string;
+  readonly parentThreadId?: string;
   readonly threadListPages?: readonly (readonly string[])[];
+  readonly loadedIds?: readonly string[];
   readonly threadName?: string;
   readonly threadCwd?: string;
   readonly initializeGate?: Promise<void>;
@@ -35,9 +40,7 @@ export interface FakeAppServerOptions {
   readonly onRequest?: (request: RecordedRequest) => void;
   readonly onConnectionChange?: (change: 1 | -1) => void;
   readonly additionalThreadIds?: readonly string[];
-  readonly scriptedResponses?: Readonly<
-    Record<string, readonly ('success' | 'drop' | { readonly errorCode: number })[]>
-  >;
+  readonly scriptedResponses?: Readonly<Record<string, readonly ScriptedResponse[]>>;
 }
 
 export async function startFakeAppServer(options: FakeAppServerOptions): Promise<FakeAppServer> {
@@ -86,19 +89,15 @@ export async function startFakeAppServer(options: FakeAppServerOptions): Promise
         socket.terminate();
         return;
       }
-      const result =
-        request.method === options.invalidResultMethod
-          ? { invalid: 'test-only malformed result' }
-          : responseFor(request, options, threadListCallCount);
+      const response =
+        behavior === 'success'
+          ? { result: responseFor(request, options, threadListCallCount) }
+          : 'errorCode' in behavior
+            ? { error: { code: behavior.errorCode, message: 'fake error' } }
+            : behavior;
       const sendResponse = (): void => {
         if (socket.readyState === 1) {
-          socket.send(
-            JSON.stringify(
-              typeof behavior === 'object'
-                ? { id: request.id, error: { code: behavior.errorCode, message: 'fake error' } }
-                : { id: request.id, result },
-            ),
-          );
+          socket.send(JSON.stringify({ id: request.id, ...response }));
         }
       };
       if (options.responseDelayMs === undefined) {
@@ -138,9 +137,14 @@ function responseFor(
   options: FakeAppServerOptions,
   threadListCallCount: number,
 ): unknown {
+  if (request.method === options.invalidResultMethod) {
+    return { invalid: 'test-only malformed result' };
+  }
   switch (request.method) {
     case 'initialize':
       return { userAgent: 'fake-app-server' };
+    case 'thread/loaded/list':
+      return { data: options.loadedIds ?? [], nextCursor: null };
     case 'thread/list':
       if (options.threadListPages !== undefined) {
         return configuredThreadListPage(request, options);
@@ -164,8 +168,12 @@ function responseFor(
             ? `cursor-${threadListCallCount}`
             : null,
       };
-    case 'thread/read':
-      return { thread: threadFixture(options, true) };
+    case 'thread/read': {
+      const params = request.params as { includeTurns?: boolean } | undefined;
+      return { thread: threadFixture(options, params?.includeTurns === true) };
+    }
+    case 'thread/turns/list':
+      return { data: threadFixture(options, true).turns ?? [], nextCursor: null };
     case 'thread/resume':
       return { thread: threadFixture({ ...options, threadStatus: 'idle' }, true) };
     case 'turn/start':
@@ -214,6 +222,7 @@ function threadFixture(
   const status = options.threadStatus;
   return {
     id: options.threadId ?? 'thread-target',
+    parentThreadId: options.parentThreadId ?? null,
     name: options.threadName ?? 'Target agent',
     cwd: options.threadCwd ?? '/workspace/target-project',
     updatedAt: 1_786_000_000,

@@ -37,20 +37,24 @@ Integration fake servers create unique filesystem sockets in the operating syste
 they never use TCP. Every stateful CLI test also creates a unique temporary `CODEX_HOME`, passes it only to
 that test's child processes, and removes inherited production socket, source-endpoint, thread-id, state,
 and discovery settings before applying test-owned values. Cleanup removes both the fake sockets and state.
-Consequently normal discovery can probe only the missing default path inside that temporary home and the
-fake endpoints explicitly registered by the test; it cannot read the user's catalog or default control
-socket.
+Paired tests supply a separate environment for each child and link both temporary control paths to
+test-owned sockets. They never read the user's endpoint catalog or control socket.
 
-The fake server records every JSON-RPC method. Discovery tests account for every contacted live endpoint
-and assert that only handshake and `thread/list` requests occurred. A controlled initialize gate observes
+The fake server records every JSON-RPC method. Single-profile discovery uses the handshake and
+`thread/list`. Paired discovery also checks `thread/loaded/list` and can read missing metadata with
+`includeTurns: false`. The paired tests check a loaded-only sender, parent identity, an explicit socket
+and an extra server with a duplicate or incomplete result. A controlled initialize gate observes
 the actual peak connection count without sleeps. Duplicate-thread tests require ambiguity rejection before
-`thread/read` or a turn, including a duplicate placed after 500 summaries, while composite and unique
+a turn, including a duplicate placed after 500 summaries, while composite and unique
 targets prove valid routing still delivers to a fake. Full-registry integration proves explicit list/send
 remain usable and visibly report non-persistence. Human-output cases distinguish mixed and all-unreachable
 discovery from a genuinely empty successful result. Reliable-delivery tests inject clocks, overload,
 dropped acknowledgments, and response gates to distinguish delivered/rejected/unknown, dedupe, TTL,
 explicit unknown retry, and concurrent owner/contender results. Cross-endpoint fixtures inspect the v2
-reply address. They also distinguish a safely retryable lost pre-turn response from an uncertain invalid
+reply address. Two CLI processes exercise the shared ledger, reply correlation and mixed-case UUID
+retries after a lost acknowledgment. State tests cover legacy receipt spelling, conflicting keys and
+repairable aliases. The contender test holds settlement until the competing caller finishes.
+Tests also distinguish a safely retryable lost pre-turn response from an uncertain invalid
 turn acknowledgment, and assert failed initialize attempts leave no open fake-server connection. Migration
 tests inspect schema-v1 endpoint preservation, complete schema-v2 endpoint/thread receipt addresses,
 permissions, and referenced-endpoint removal. The fake also injects a malformed WebSocket frame to prove a

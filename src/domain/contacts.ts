@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { endpointIdSchema } from './endpoints.js';
+import { endpointIdSchema, parseSessionAddress } from './endpoints.js';
 import { nonBlankStringSchema, threadIdSchema, validateNonBlankString } from './primitives.js';
 
 export const MAX_CONTACTS = 10_000;
@@ -34,6 +34,7 @@ export interface ContactInput {
 
 export interface PeerSummary {
   readonly address: string;
+  readonly parentThreadId?: string | null;
   readonly endpointId: string;
   readonly threadId: string;
   readonly alias?: string;
@@ -55,21 +56,44 @@ export function normalizeContactAlias(alias: string): string {
   );
 }
 
+function looksLikeThreadId(value: string): boolean {
+  return /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(value.trim());
+}
+
+export function assertUsableAlias(alias: string): void {
+  if (parseSessionAddress(alias) || looksLikeThreadId(alias)) {
+    throw new Error('A contact alias cannot be a session address or UUID');
+  }
+}
+
 export function validateContact(input: ContactInput): Contact {
-  return contactSchema.parse({ ...input, alias: normalizeContactAlias(input.alias) });
+  const alias = normalizeContactAlias(input.alias);
+  assertUsableAlias(alias);
+  return contactSchema.parse({ ...input, alias });
 }
 
 export function findPeers(query: string, peers: readonly PeerSummary[]): FindPeersResult {
   const normalizedQuery = validateNonBlankString(query, 'Contact query').toLocaleLowerCase('en-US');
   const exactAlias = peers.filter((peer) => peer.alias === normalizedQuery);
+  if (exactAlias.length > 0) {
+    assertUsableAlias(normalizedQuery);
+  }
   if (exactAlias.length === 1 && exactAlias[0] !== undefined) {
     return { kind: 'one', matches: [exactAlias[0]] };
   }
-  const matches = peers.filter((peer) =>
-    [peer.alias, peer.project, peer.displayLabel, peer.threadId]
+  const threadIdQuery = looksLikeThreadId(normalizedQuery);
+  const addressQuery = parseSessionAddress(query);
+  const matches = peers.filter((peer) => {
+    if (addressQuery) {
+      return peer.endpointId === addressQuery.endpointId && peer.threadId === addressQuery.threadId;
+    }
+    if (threadIdQuery) {
+      return peer.threadId.toLowerCase() === normalizedQuery;
+    }
+    return [peer.alias, peer.project, peer.displayLabel, peer.threadId]
       .filter((value): value is string => value !== undefined)
-      .some((value) => value.toLocaleLowerCase('en-US').includes(normalizedQuery)),
-  );
+      .some((value) => value.toLocaleLowerCase('en-US').includes(normalizedQuery));
+  });
   if (matches.length === 0) {
     return { kind: 'none', matches: [] };
   }

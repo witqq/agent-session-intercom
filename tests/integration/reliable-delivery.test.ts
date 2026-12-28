@@ -389,32 +389,40 @@ describe('reliable delivery against isolated app-servers', () => {
   });
 
   it('returns conservative unknown when a contender bound expires without taking ownership', async () => {
-    let observeTurn!: () => void;
-    const turnObserved = new Promise<void>((resolve) => {
-      observeTurn = resolve;
-    });
-    const server = await fake({
-      threadStatus: 'idle',
-      responseDelayMs: 80,
-      onRequest: (request) => {
-        if (request.method.startsWith('turn/')) observeTurn();
+    const server = await fake({ threadStatus: 'idle' });
+    const accepted = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const owner = deliverReliably({
+      ...input(server),
+      dispatch: async (envelope) => {
+        const result = await dispatch(server, envelope);
+        accepted.resolve();
+        await release.promise;
+        return result;
       },
     });
-    const owner = deliverReliably(input(server));
-    await turnObserved;
-
-    const contender = await deliverReliably({
-      ...input(server),
-      contenderWaitMs: 10,
-      contenderPollMs: 2,
-    });
-
-    expect(contender).toMatchObject({ status: 'unknown', reason: 'contended' });
-    expect((await state()).deliveries[0]).toMatchObject({
-      status: 'prepared',
-      senderThreadId: 'thread-sender',
-      targetThreadId: 'thread-target',
-    });
+    try {
+      await Promise.race([
+        accepted.promise,
+        owner.then(() => {
+          throw new Error('Owner finished before the fake server accepted the turn');
+        }),
+      ]);
+      const contender = await deliverReliably({
+        ...input(server),
+        contenderWaitMs: 10,
+        contenderPollMs: 2,
+      });
+      expect(contender).toMatchObject({ status: 'unknown', reason: 'contended' });
+      expect((await state()).deliveries[0]).toMatchObject({
+        status: 'prepared',
+        senderThreadId: 'thread-sender',
+        targetThreadId: 'thread-target',
+      });
+    } finally {
+      release.resolve();
+      await owner;
+    }
     expect((await owner).status).toBe('delivered');
     expect(turnRequests(server)).toHaveLength(1);
   });

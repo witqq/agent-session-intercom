@@ -65,7 +65,7 @@ const DEFAULT_RETRY_POLICY: RetryPolicy = {
 export async function deliverReliably(
   options: ReliableDeliveryOptions,
 ): Promise<ReliableDeliveryResult> {
-  const messageId = validateMessageId(options.messageId);
+  const requestedMessageId = validateMessageId(options.messageId);
   const request = normalizeDeliveryRequest(options);
   const requestDigest = deliveryRequestDigest(request);
   const retryPolicy = validateRetryPolicy(options.retryPolicy ?? DEFAULT_RETRY_POLICY);
@@ -87,7 +87,7 @@ export async function deliverReliably(
     ((milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds)));
   const jitterSample = options.jitterSample ?? Math.random;
   const reservation = await options.store.reserveDelivery({
-    messageId,
+    messageId: requestedMessageId,
     requestDigest,
     senderEndpointId: request.sender.address.endpointId,
     senderThreadId: request.sender.address.threadId,
@@ -99,6 +99,8 @@ export async function deliverReliably(
     retryUnknown: options.retryUnknown ?? false,
   });
 
+  // Preserve the spelling on an existing receipt for replies to older envelopes.
+  const { messageId } = reservation.record;
   if (reservation.kind === 'settled') {
     return toDeliveryResult(reservation.record);
   }

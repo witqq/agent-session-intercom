@@ -10,6 +10,7 @@ describe('thread list selection', () => {
     );
 
     expect(params).toMatchObject({
+      useStateDbOnly: true,
       cwd: '/workspace/report',
       searchTerm: 'review',
       cursor: 'next-page',

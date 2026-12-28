@@ -8,7 +8,6 @@ interface PendingRequest {
   readonly resolve: (value: unknown) => void;
   readonly reject: (error: Error) => void;
   readonly timeout: NodeJS.Timeout;
-  dispatched: boolean;
 }
 
 export type AppServerRequestPhase = 'pre-dispatch' | 'post-dispatch' | 'response';
@@ -39,7 +38,8 @@ export class AppServerRequestError extends Error {
 }
 
 const rpcResponseSchema = z.object({
-  id: z.union([z.number(), z.string()]),
+  id: z.union([z.number(), z.string().regex(/^[1-9]\d*$/)]),
+  method: z.never().optional(),
   result: z.unknown().optional(),
   error: z
     .object({
@@ -91,8 +91,8 @@ export class AppServerClient {
     });
     this.#socket = socket;
     socket.on('message', (data) => this.#handleMessage(data));
-    socket.on('close', () => this.#rejectAll(new Error('Codex app-server connection closed')));
-    socket.on('error', (error) => this.#handleSocketError(socket, error));
+    socket.on('close', () => this.#rejectAll());
+    socket.on('error', () => this.#handleSocketError(socket));
 
     await new Promise<void>((resolve, reject) => {
       const timeout = setTimeout(() => {
@@ -152,37 +152,34 @@ export class AppServerClient {
   }
 
   #request(method: string, params: unknown, timeoutMs: number): Promise<unknown> {
-    const socket = this.#requireOpenSocket();
+    const socket = this.#requireOpenSocket(method);
     const id = this.#nextRequestId;
     this.#nextRequestId += 1;
 
     return new Promise((resolve, reject) => {
-      const timeout = setTimeout(() => {
-        this.#pending.delete(id);
-        reject(
-          new AppServerRequestError(method, pending.dispatched ? 'post-dispatch' : 'pre-dispatch'),
-        );
-      }, timeoutMs);
-      timeout.unref();
-      const pending: PendingRequest = { method, resolve, reject, timeout, dispatched: false };
-      this.#pending.set(id, pending);
-      socket.send(JSON.stringify({ method, id, params }), (error) => {
-        if (!this.#pending.has(id)) {
-          return;
-        }
-        if (error != null) {
-          this.#pending.delete(id);
+      const frame = JSON.stringify({ method, id, params });
+      const fail = (): void => {
+        if (this.#pending.delete(id)) {
           clearTimeout(timeout);
-          reject(new AppServerRequestError(method, 'pre-dispatch'));
-          return;
+          reject(new AppServerRequestError(method, 'post-dispatch'));
         }
-        pending.dispatched = true;
-      });
+      };
+      const timeout = setTimeout(fail, timeoutMs);
+      timeout.unref();
+      // The peer can receive the frame before ws invokes its write callback.
+      this.#pending.set(id, { method, resolve, reject, timeout });
+      try {
+        socket.send(frame, (error) => {
+          if (error != null) fail();
+        });
+      } catch {
+        fail();
+      }
     });
   }
 
   public notify(method: string, params: unknown): void {
-    this.#requireOpenSocket().send(JSON.stringify({ method, params }));
+    this.#requireOpenSocket(method).send(JSON.stringify({ method, params }));
   }
 
   public async close(): Promise<void> {
@@ -197,9 +194,11 @@ export class AppServerClient {
     });
   }
 
-  #requireOpenSocket(): WebSocket {
+  #requireOpenSocket(method: string): WebSocket {
     if (this.#socket?.readyState !== WebSocket.OPEN) {
-      throw new Error('Codex app-server connection is not open');
+      throw new AppServerRequestError(method, 'pre-dispatch', {
+        message: 'Codex app-server connection is not open',
+      });
     }
     return this.#socket;
   }
@@ -209,7 +208,7 @@ export class AppServerClient {
     try {
       parsedJson = JSON.parse(data.toString());
     } catch {
-      this.#rejectAll(new Error('Codex app-server returned invalid JSON'));
+      this.#rejectAll();
       return;
     }
 
@@ -217,10 +216,7 @@ export class AppServerClient {
     if (!parsedResponse.success) {
       return;
     }
-    const numericId =
-      typeof parsedResponse.data.id === 'number'
-        ? parsedResponse.data.id
-        : Number.parseInt(parsedResponse.data.id, 10);
+    const numericId = Number(parsedResponse.data.id);
     const pending = this.#pending.get(numericId);
     if (pending === undefined) {
       return;
@@ -228,6 +224,12 @@ export class AppServerClient {
     this.#pending.delete(numericId);
     clearTimeout(pending.timeout);
 
+    const hasError = 'error' in parsedResponse.data;
+    const hasResult = 'result' in parsedResponse.data;
+    if (hasError === hasResult) {
+      pending.reject(new AppServerRequestError(pending.method, 'post-dispatch'));
+      return;
+    }
     if (parsedResponse.data.error !== undefined) {
       pending.reject(
         new AppServerRequestError(pending.method, 'response', {
@@ -239,26 +241,19 @@ export class AppServerClient {
     pending.resolve(parsedResponse.data.result);
   }
 
-  #rejectAll(error: Error): void {
+  #rejectAll(): void {
     for (const pending of this.#pending.values()) {
       clearTimeout(pending.timeout);
-      pending.reject(
-        error instanceof AppServerRequestError
-          ? error
-          : new AppServerRequestError(
-              pending.method,
-              pending.dispatched ? 'post-dispatch' : 'pre-dispatch',
-            ),
-      );
+      pending.reject(new AppServerRequestError(pending.method, 'post-dispatch'));
     }
     this.#pending.clear();
   }
 
-  #handleSocketError(socket: WebSocket, error: Error): void {
+  #handleSocketError(socket: WebSocket): void {
     if (this.#socket === socket) {
       this.#socket = undefined;
     }
-    this.#rejectAll(safeTransportError('Codex app-server transport error', error));
+    this.#rejectAll();
     if (socket.readyState !== WebSocket.CLOSED) {
       socket.terminate();
     }

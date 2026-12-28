@@ -1,6 +1,7 @@
 import { AppServerClient } from '../app-server/client.js';
 import { findThreadById, type ThreadMembershipResult } from '../app-server/threads.js';
 import { type EnvironmentConfig, validateDiscoveryConcurrency } from '../config/environment.js';
+import { assertUsableAlias } from '../domain/contacts.js';
 import {
   createEndpointCandidate,
   parseSessionAddress,
@@ -23,53 +24,32 @@ export interface ResolvedTarget {
   readonly threadId: string;
 }
 
+export async function lookupTargetAddress(address: string, store: LocalStateStore) {
+  const parsed = parseSessionAddress(address);
+  const contact = await store.getContact(address);
+  if (contact) assertUsableAlias(contact.alias);
+  return parsed ?? contact;
+}
+
 export async function resolveTarget(options: ResolveTargetOptions): Promise<ResolvedTarget> {
-  const contact = await options.store.getContact(options.address);
-  if (contact !== undefined) {
-    if (options.explicitSocketPath !== undefined) {
-      const explicitEndpoint = await createEndpointCandidate(
-        options.explicitSocketPath,
-        'explicit',
-      );
-      if (explicitEndpoint.endpointId !== contact.endpointId) {
-        throw new Error('Contact target does not match --socket');
-      }
-      return { endpoint: explicitEndpoint, threadId: contact.threadId };
-    }
-    return {
-      endpoint: await resolveEndpointById(contact.endpointId, options),
-      threadId: contact.threadId,
-    };
-  }
-  const parsedAddress = parseSessionAddress(options.address);
+  const parsedAddress = await lookupTargetAddress(options.address, options.store);
   if (options.explicitSocketPath !== undefined) {
     const endpoint = await createEndpointCandidate(options.explicitSocketPath, 'explicit');
-    if (parsedAddress !== null && parsedAddress.endpointId !== endpoint.endpointId) {
+    if (parsedAddress && parsedAddress.endpointId !== endpoint.endpointId) {
       throw new Error('Endpoint-aware target does not match --socket');
     }
     return {
       endpoint,
-      threadId:
-        parsedAddress === null
-          ? validateThreadId(options.address, 'Target thread id')
-          : parsedAddress.threadId,
+      threadId: parsedAddress?.threadId ?? validateThreadId(options.address, 'Target thread id'),
     };
   }
 
-  const candidates = await collectEndpointCandidates({
-    environment: options.environment,
-    store: options.store,
-  });
-  if (parsedAddress !== null) {
-    const endpoint = candidates.find(
-      (candidate) => candidate.endpointId === parsedAddress.endpointId,
-    );
-    if (endpoint === undefined) {
-      throw new Error('Endpoint-aware target refers to an unknown endpoint');
-    }
+  if (parsedAddress) {
+    const endpoint = await resolveEndpointById(parsedAddress.endpointId, options);
     return { endpoint, threadId: parsedAddress.threadId };
   }
 
+  const candidates = await collectEndpointCandidates(options);
   const threadId = validateThreadId(options.address, 'Target thread id');
   const membership = await inspectThreadMembership(candidates, threadId, options.environment);
   if (membership.some((result) => result.status === 'indeterminate')) {
@@ -95,13 +75,7 @@ export async function resolveTarget(options: ResolveTargetOptions): Promise<Reso
     return { endpoint, threadId };
   }
 
-  return {
-    endpoint: await createEndpointCandidate(
-      options.environment.socketPath,
-      options.environment.socketSource,
-    ),
-    threadId,
-  };
+  throw new Error('Target thread id was not found. Check the address with who --json.');
 }
 
 export async function resolveEndpointById(
@@ -154,7 +128,11 @@ export async function inspectThreadMembership(
         continue;
       }
       try {
-        const result = await findThreadById(client, threadId);
+        const result = await findThreadById(
+          client,
+          threadId,
+          environment.peerSocketPath !== undefined,
+        );
         results[index] = { endpointId: candidate.endpointId, ...result };
       } catch {
         results[index] = { endpointId: candidate.endpointId, status: 'indeterminate' };

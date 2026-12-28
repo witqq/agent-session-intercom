@@ -4,7 +4,9 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { afterEach, describe, expect, it } from 'vitest';
+import { buildPeerSummaries } from '../../src/core/address-book.js';
 import { toRegisteredEndpoint } from '../../src/core/discover-sessions.js';
+import { findPeers } from '../../src/domain/contacts.js';
 import { MAX_TTL_MS } from '../../src/domain/delivery.js';
 import { createEndpointCandidate, endpointIdForCanonicalPath } from '../../src/domain/endpoints.js';
 import {
@@ -15,6 +17,7 @@ import {
 import { createLocalStateStoreForTesting } from '../../src/state/local-state-testing.js';
 
 const temporaryDirectories: string[] = [];
+const messageId = 'abcdefab-1234-4abc-8abc-123456abcdef';
 const CONTACT_REFRESH_PERFORMANCE_LIMIT_MS = 1_000;
 
 afterEach(async () => {
@@ -288,6 +291,66 @@ describe('private local endpoint state', () => {
     expect(await readFile(statePath, 'utf8')).toBe(overLimitState);
   });
 
+  it('shares a new reservation across UUID spellings and rejects a changed request', async () => {
+    const store = new LocalStateStore(await createStatePath());
+    const input = { ...reserveDeliveryFixture(1_000), messageId };
+    const original = await store.reserveDelivery({ ...input, messageId: messageId.toUpperCase() });
+    expect(original).toMatchObject({ kind: 'owner', record: { messageId } });
+    await expect(store.reserveDelivery(input)).resolves.toEqual({
+      kind: 'contender',
+      record: original.record,
+    });
+    await expect(
+      store.reserveDelivery({ ...input, requestDigest: 'b'.repeat(64) }),
+    ).rejects.toThrow('different delivery request');
+  });
+
+  it('looks up, settles and deduplicates a legacy UUID without changing its spelling', async () => {
+    const statePath = await createStatePath();
+    const original = preparedDeliveryRecordFixture({ messageId: messageId.toUpperCase() });
+    await mkdir(dirname(statePath), { recursive: true });
+    await writeFile(
+      statePath,
+      JSON.stringify({ schemaVersion: 2, endpoints: [], deliveries: [original] }),
+      { mode: 0o600 },
+    );
+    const store = new LocalStateStore(statePath);
+    await expect(store.getDelivery(messageId)).resolves.toEqual(original);
+    const settled = await store.settleDelivery(
+      messageId,
+      original.leaseOwner,
+      { status: 'unknown', reason: 'ambiguous' },
+      1,
+    );
+    expect(settled.messageId).toBe(messageId.toUpperCase());
+    const input = { ...reserveDeliveryFixture(1_000), messageId };
+    await expect(store.reserveDelivery(input)).resolves.toEqual({
+      kind: 'settled',
+      record: settled,
+    });
+    await expect(store.read()).resolves.toMatchObject({ deliveries: [settled] });
+  });
+
+  it.each([2, 3])('blocks a UUID case collision in v%i without writing', async (schemaVersion) => {
+    const statePath = await createStatePath();
+    const bytes = JSON.stringify({
+      schemaVersion,
+      endpoints: [],
+      deliveries: [
+        deliveryRecordFixture({ messageId }),
+        deliveryRecordFixture({ messageId: messageId.toUpperCase() }),
+      ],
+      ...(schemaVersion === 3 ? { contacts: [] } : {}),
+    });
+    await mkdir(dirname(statePath), { recursive: true });
+    await writeFile(statePath, bytes, { mode: 0o600 });
+    const store = new LocalStateStore(statePath);
+    await expect(store.reserveDelivery(reserveDeliveryFixture(1_000))).rejects.toThrow(
+      'Delivery message ids must be unique',
+    );
+    expect(await readFile(statePath, 'utf8')).toBe(bytes);
+  });
+
   it('rejects duplicate persisted delivery message ids without overwriting their bytes', async () => {
     const statePath = await createStatePath();
     const duplicateState = `${JSON.stringify({
@@ -449,6 +512,66 @@ describe('private local endpoint state', () => {
     expect(migrated).toMatchObject({ schemaVersion: 3, endpoints: [endpoint] });
     expect(migrated.schemaVersion === 3 ? migrated.deliveries : []).toEqual([delivery]);
   });
+
+  it('rejects address and UUID aliases on add and rename without writing', async () => {
+    const statePath = await createStatePath();
+    const endpoint = await endpointFixture(statePath, 'first.sock');
+    const store = new LocalStateStore(statePath);
+    await store.addEndpoint(endpoint);
+    await store.addContact({ alias: 'safe', endpointId: endpoint.endpointId, threadId: 'first' });
+    const before = await readFile(statePath, 'utf8');
+    for (const alias of [messageId.toUpperCase(), `${endpoint.endpointId}:thread`]) {
+      await expect(
+        store.addContact({ alias, endpointId: endpoint.endpointId, threadId: 'other' }),
+      ).rejects.toThrow('cannot be a session address or UUID');
+      await expect(store.renameContact('safe', alias)).rejects.toThrow(
+        'cannot be a session address or UUID',
+      );
+    }
+    expect(await readFile(statePath, 'utf8')).toBe(before);
+  });
+
+  it('ignores address fragments in a legacy alias when looking up a thread or address', () => {
+    const endpointId = 'ep_Abcdefghijklmnopqrstuv';
+    const address = `${endpointId}:${messageId}`;
+    const peers = buildPeerSummaries(
+      [],
+      [
+        { alias: `${address.toLowerCase()}-old`, endpointId, threadId: 'other' },
+        { alias: 'safe', endpointId, threadId: messageId },
+      ],
+    );
+    for (const query of [messageId, address]) {
+      expect(findPeers(query, peers)).toMatchObject({ kind: 'one', matches: [{ address }] });
+    }
+  });
+
+  it.each([messageId.toUpperCase(), `ep_Abcdefghijklmnopqrstuv:${messageId}`])(
+    'keeps a legacy alias %s repairable without redirecting find',
+    async (alias) => {
+      const statePath = await createStatePath();
+      const endpoint = await endpointFixture(statePath, 'first.sock');
+      const contacts = [
+        { alias: alias.toLowerCase(), endpointId: endpoint.endpointId, threadId: 'other' },
+        {
+          alias: 'ep_1234567890123456789012:old',
+          endpointId: endpoint.endpointId,
+          threadId: 'old',
+        },
+      ];
+      await mkdir(dirname(statePath), { recursive: true });
+      await writeFile(
+        statePath,
+        JSON.stringify({ schemaVersion: 3, endpoints: [endpoint], deliveries: [], contacts }),
+        { mode: 0o600 },
+      );
+      const store = new LocalStateStore(statePath);
+      const peers = buildPeerSummaries([], await store.listContacts());
+      expect(() => findPeers(alias, peers)).toThrow('cannot be a session address or UUID');
+      await expect(store.renameContact(alias, 'safe')).resolves.toMatchObject({ alias: 'safe' });
+      await expect(store.removeContact('ep_1234567890123456789012:old')).resolves.toBe(true);
+    },
+  );
 
   it('requires explicit rename and never rebinds aliases or canonical addresses', async () => {
     const statePath = await createStatePath();

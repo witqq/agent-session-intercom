@@ -1,7 +1,43 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { loadEnvironment } from '../../src/config/environment.js';
 
 describe('agent environment', () => {
+  it('shares only Intercom state across the selected homes and protects a separate ledger', () => {
+    const root = mkdtempSync(join(tmpdir(), 'intercom-pair-'));
+    const first = join(root, 'first');
+    const second = join(root, 'second');
+    const other = join(root, 'other');
+    const pair = { AGENT_SESSION_INTERCOM_PROFILES: `${first}:${second}` };
+    const config = (home: string) => loadEnvironment({ ...pair, CODEX_HOME: home });
+    try {
+      const original = loadEnvironment({ CODEX_HOME: first });
+      const independent = loadEnvironment({ CODEX_HOME: second });
+      expect(config(second).statePath).toBe(original.statePath);
+      expect(config(first).statePath).toBe(original.statePath);
+      expect(config(second).defaultSocketPath).toBe(independent.defaultSocketPath);
+      expect(config(other)).toEqual(loadEnvironment({ CODEX_HOME: other }));
+      mkdirSync(join(second, 'agent-session-intercom'), { recursive: true });
+      writeFileSync(independent.statePath, 'existing');
+      expect(() => config(first)).toThrow(/separate Intercom state/);
+      expect(() => config(second)).toThrow(/separate Intercom state/);
+      expect(loadEnvironment({ CODEX_HOME: second })).toEqual(independent);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it.each(['', 'one:two', '/one:/one/', '/one:/two:/three'])(
+    'rejects invalid profile pair %s',
+    (pair) => {
+      expect(() => loadEnvironment({ AGENT_SESSION_INTERCOM_PROFILES: pair })).toThrow(
+        'AGENT_SESSION_INTERCOM_PROFILES',
+      );
+    },
+  );
+
   it('derives the current sender address from CODEX_THREAD_ID', () => {
     expect(
       loadEnvironment(

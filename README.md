@@ -11,6 +11,9 @@ it does not start Codex or create a parallel resumed CLI session.
 
 ## Installation
 
+For two local profiles, use the source build and follow [Pair two profiles](docs/DEVELOPMENT.md#pair-two-profiles).
+The registry command below installs the published release for single-profile use.
+
 ```bash
 npm install --global agent-session-intercom@1.0.0
 agent-session-intercom --version
@@ -21,10 +24,29 @@ Source development uses pnpm 11.21 and an optional local link; see
 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md). Registry installation does not require the project checkout or
 its `node_modules`.
 
-Session discovery checks the default control socket under `CODEX_HOME`, an optional
+Session discovery checks the default control socket under `CODEX_HOME`, a configured peer, an optional
 `CODEX_APP_SERVER_SOCKET`, and previously registered custom sockets. Pass `--socket <path>` for a
 single-endpoint query. A successful explicit connection registers its canonical endpoint for later
-discovery; an environment-only endpoint stays ephemeral.
+discovery. An environment-only endpoint stays ephemeral unless explicitly persisted.
+
+## Message another profile
+
+For another thread on the same server, prefer the host's `codex_tui` tool. Between paired servers,
+run `agent-session-intercom who --json` from your own profile. Match the agent's `endpointId` to
+the endpoint with `profile: "peer"`. Check the project, thread id and status. A null `parentThreadId`
+identifies a top-level session. If several candidates fit, confirm the address before sending.
+Copy the selected `address` into `ADDRESS`. The recipient uses the incoming envelope's `messageId`
+as `MESSAGE_ID`.
+
+```sh
+agent-session-intercom send "$ADDRESS" "Please review the report." --json
+agent-session-intercom reply "$MESSAGE_ID" "Review complete." --json
+```
+
+The paired CLI sends directly to an active turn using its observed id or starts a turn on an idle
+thread. It refuses unloaded targets. Both profiles use the first profile's private Intercom registry,
+contacts and delivery receipts. Each Codex server retains its own authorization and history.
+See [Agent usage](docs/AGENT-USAGE.md) for address selection and safe recovery.
 
 ## List sessions
 
@@ -34,8 +56,10 @@ agent-session-intercom sessions --search "report" --json
 agent-session-intercom sessions --cwd "$PWD" --ndjson
 ```
 
-The listing probes candidate endpoints concurrently with bounded connection timeouts. One stale socket is
-reported as unreachable without hiding sessions from healthy endpoints. Each session contains a stable
+The listing shares the result limit across endpoints in rounds. In paired mode it includes loaded
+threads missing from the index and prioritizes loaded sessions. Outside a pair, discovery relies on
+the server index and may miss in-memory sessions. The listing probes endpoints concurrently.
+An unreachable socket leaves the other servers' results visible. Each session contains a stable
 endpoint id and composite address such as `ep_xxx:thread-id`, plus thread id, title, status, timestamp, and
 only the basename of the project directory. It does not return socket paths, transcript contents, or the
 absolute working directory. The CLI and typed APIs accept integer limits from 1 through 500 and reject
@@ -51,8 +75,8 @@ agent-session-intercom endpoints list --json
 agent-session-intercom endpoints remove <endpoint-id> --json
 ```
 
-`endpoints add` verifies the existing app-server before saving it. The private registry is stored under
-`CODEX_HOME` with user-only permissions. Default output contains the stable endpoint id, optional label,
+`endpoints add` verifies the existing app-server before saving it. The private registry uses the
+current home outside a pair. Default output contains the stable endpoint id, optional label,
 and reachability only; the socket mapping remains private. Custom filesystem socket paths cannot be
 enumerated automatically, so register each one once or use it successfully through `--socket`. The
 registry accepts up to 62 custom endpoints, reserving discovery capacity for the default and environment
@@ -72,9 +96,9 @@ agent-session-intercom send <target-thread-id> "Please review the report." \
 
 Use the composite `endpointId:threadId` returned by `sessions` to select an endpoint directly. A bare
 thread id is resolved across reachable candidates when it has one match; duplicate matches fail without
-delivery and require the composite address or an explicit `--socket`. When complete membership scanning has
-no match, the configured single-socket route remains the compatibility fallback.
-An exact contact alias created with `contacts add` takes precedence over thread-id and metadata lookup.
+delivery. Zero matches also fail. Check the returned address or supply an explicit `--socket` for
+a verified destination. Exact contact aliases take precedence over metadata queries. New aliases
+cannot be UUIDs or composite addresses. Rename any conflicting legacy alias before using the address.
 Bare-id resolution paginates each reachable endpoint to establish membership beyond the ordinary
 500-session display limit. If pagination fails, cycles, or reaches its safety ceiling before absence can be
 proved, the command rejects and requires a composite address or explicit socket instead of guessing.
@@ -86,13 +110,17 @@ one reachable source endpoint. When the same thread id exists on multiple endpoi
 address.
 
 The reliable send path creates envelope version 2 and returns exactly `delivered`, `rejected`, or `unknown`.
-`delivered` means the app-server acknowledged `turn/start` or `turn/steer`, not that the agent finished the
-work. `unknown` means a turn request may have reached app-server but its acknowledgment was lost. Only
+`delivered` means the app-server acknowledged `turn/start` or `turn/steer`. Work may still be in progress.
+`unknown` means acceptance is uncertain or another caller is still waiting for confirmation. Only
 `delivered` exits zero. Supply a stable `--message-id` to deduplicate retries; the same id with changed text,
 source, target, TTL, sender metadata, or correlation id is rejected. An unknown record is not sent again
 unless the caller adds `--retry-unknown`. `--retry-count`, `--retry-delay-ms`, `--retry-backoff`, and
 `--retry-jitter` bound automatic retry of overload and other failures known to occur before acceptance.
 `--ttl-ms` is anchored to the first attempt and is not extended by duplicates or retries.
+Message UUIDs are compared case-insensitively. Do not resend after an unknown outcome.
+Only automatic retries within one paired invocation retain the observed turn. A separately authorized
+`--retry-unknown` on `send` or `reply` checks the session again and can target a later turn.
+That retry or a new id can duplicate the input.
 
 ## Address book and replies
 
@@ -166,6 +194,10 @@ of the envelope. The exported version-1 schema and low-level `sendMessage` API r
 callers; reliable delivery uses version 2.
 
 ## Typed API
+
+The low-level `dispatchSerializedMessage` example below reads turns and can resume an unloaded
+thread through app-server. For delivery restricted to loaded threads with turn checks across automatic retries,
+use the paired CLI.
 
 ```ts
 import {
@@ -262,7 +294,8 @@ bodies, and absolute home paths are not emitted by default.
 ### Command not found after installation
 
 Use Node.js 24.18 or newer. Confirm that the active npm global bin directory is in `PATH`, then reinstall
-`agent-session-intercom@1.0.0` and run `agent-session-intercom --version`.
+`agent-session-intercom@1.0.0` for single-profile use. For pairing, check the source build and
+launcher in [Development](docs/DEVELOPMENT.md#pair-two-profiles).
 
 ### Cannot connect to the Unix socket
 

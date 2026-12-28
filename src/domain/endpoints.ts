@@ -12,6 +12,8 @@ export const endpointCandidateSchema = z
     endpointId: endpointIdSchema,
     socketPath: z.string().trim().min(1),
     source: endpointSourceSchema,
+    profile: z.enum(['current', 'peer']).optional(),
+    includeLoaded: z.boolean().optional(),
     label: z.string().trim().min(1).optional(),
   })
   .refine(
