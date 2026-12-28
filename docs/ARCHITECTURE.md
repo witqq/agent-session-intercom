@@ -37,8 +37,11 @@ bodies.
 - `src/core/reliable-delivery.ts` composes reservation, v2 envelope construction, classified dispatch,
   retry, and terminal receipt through domain ports without depending on concrete storage or transport
   errors.
-- `src/core/resolve-source.ts` authorizes a sender as an endpoint-plus-thread address independently from
-  target selection.
+- `src/core/resolve-source.ts` resolves the source independently from the target. The CLI retains the
+  source thread's working directory and checks both endpoint ids against the configured profile set.
+  The exported `resolveSource` returns only the address.
+- `src/paired-message.ts` formats paired input, using `src/config/project-name.ts` for the optional name.
+- `src/domain/reply-code.ts` derives a short reference and rejects multiple matches.
 - `src/core/reply-message.ts` authorizes endpoint-plus-thread reply identity and derives the original
   sender target plus correlation id without transport or filesystem knowledge.
 - `src/cli.ts` converts human or agent commands into API calls and formats safe output.
@@ -178,7 +181,7 @@ is `unknown` and is never automatically retried. TTL is checked before every att
 The public terminal statuses are `delivered`, `rejected`, and `unknown`. Delivered means app-server
 acknowledgment only, not that the target agent completed the requested work.
 
-`reply` reads the original delivery receipt by message id, resolves the current sender independently, and
+`reply` reads the original delivery receipt by code or full message id, resolves the current sender independently, and
 requires its endpoint id and thread id to equal the original target. Explicit `--from-thread` plus
 `--from-endpoint` is a validated sender override, not an authorization bypass. The new target is the
 receipt's original sender address, resolved through the endpoint catalog; unknown or forged endpoint ids
@@ -187,12 +190,34 @@ correlation id, and never copies original content.
 
 ## Message envelope
 
-The reliable model-visible text starts with `[agent-session-intercom/v2]` followed by a single JSON object.
+Every reliable delivery builds the same validated envelope before presentation.
 Version 2 contains protocol/version discriminants, UUID, anchored sent/expiry timestamps, optional
 correlation, sender identity and canonical address, canonical target and reply addresses, and text content.
 Runtime validation requires the sender thread to match its canonical address before reservation, and the
 reply address to match that canonical sender address at the envelope boundary. Version 1 and its low-level
 API remain exported unchanged for existing callers.
+
+For two endpoints in the configured profile set, the CLI renders the envelope as one
+`[Intercom · Анна · проект reports · reply 349fef85dca1]` header followed by a newline and the
+original text, including trailing whitespace. The dispatcher reuses that rendering across automatic
+retries. For any outside endpoint and for `serializeEnvelopeV2`, the representation stays
+`[agent-session-intercom/v2]` followed by a newline and a single JSON object. The presentation
+decision is independent of paired transport safeguards. An explicit socket can be a profile socket.
+
+The header uses the source thread's working directory basename (`root` for the filesystem root).
+Without a directory it falls back to the envelope project. An explicit `--from-project` takes
+precedence. With a matching project, the CLI can read the optional Markdown table in
+`~/WebstormProjects/PROJECT-NAME-INVENTORY.md`. It matches the physical directory (the exact absolute
+directory if resolution fails) to a single backtick-quoted path in the first column and uses the
+name in the second. Missing or duplicate entries supply no name. An explicit `--from-label` wins.
+The header limits each field to 48 characters and omits unsafe names or substitutes `проект не указан`
+for unsafe projects. Display data cannot confer permissions. The automatic name and directory
+lookup affect neither the request digest nor the CLI receipt.
+
+The reply code is the first 12 hexadecimal digits of the SHA-256 digest of the lowercase message
+UUID. It indexes no separate state. The CLI scans one validated ledger snapshot for exactly one
+match, fails before connecting on missing or ambiguous codes, and keeps the stored UUID for
+correlation. A full UUID still selects its record directly. The same address checks apply to both.
 
 ## Package boundary
 

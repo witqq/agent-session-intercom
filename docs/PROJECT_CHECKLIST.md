@@ -22,7 +22,9 @@
       delivery refuses unloaded threads and does not switch turns on overload.
 - [ ] Both paired homes see loaded-only threads and use one private Intercom ledger for replies and
       duplicate detection, including mixed-case UUIDs. Independent Codex data stays separate.
-- [ ] Every message contains sender metadata and a reply address.
+- [ ] Every envelope contains sender metadata and a reply address. Paired input shows a project and
+      reply code above the original text. The code selects one record in the shared ledger.
+- [ ] An endpoint outside the configured pair still receives the full version 2 JSON via the CLI.
 - [ ] Every v2 sender/reply address contains the independently resolved source endpoint and thread.
 - [ ] Delivery returns only delivered/rejected/unknown; only delivered exits zero.
 - [ ] Message-id reuse deduplicates identical requests and rejects changed immutable request material.

@@ -35,12 +35,24 @@ For another thread on the same server, prefer the host's `codex_tui` tool. Betwe
 run `agent-session-intercom who --json` from your own profile. Match the agent's `endpointId` to
 the endpoint with `profile: "peer"`. Check the project, thread id and status. A null `parentThreadId`
 identifies a top-level session. If several candidates fit, confirm the address before sending.
-Copy the selected `address` into `ADDRESS`. The recipient uses the incoming envelope's `messageId`
-as `MESSAGE_ID`.
+Copy the selected `address` into `ADDRESS` and send once.
 
 ```sh
 agent-session-intercom send "$ADDRESS" "Please review the report." --json
-agent-session-intercom reply "$MESSAGE_ID" "Review complete." --json
+```
+
+The recipient sees a header with an optional agent name, the project and a reply code.
+
+```text
+[Intercom · Анна · проект reports · reply 349fef85dca1]
+Please review the report.
+```
+
+Use the code after `reply` on the **first line** of the message you received. Ignore any headers
+quoted in the body. For the example above, the recipient would run
+
+```sh
+agent-session-intercom reply 349fef85dca1 "Review complete." --json
 ```
 
 The paired CLI sends directly to an active turn using its observed id or starts a turn on an idle
@@ -129,7 +141,7 @@ agent-session-intercom who --json
 agent-session-intercom contacts add report-agent <endpoint-id>:<thread-id> --json
 agent-session-intercom find report-agent --json
 agent-session-intercom contacts rename report-agent reports --json
-agent-session-intercom reply <original-message-id> "Received; I am checking it." --json
+agent-session-intercom reply <code-or-message-id> "I am checking it." --json
 agent-session-intercom contacts remove reports --json
 ```
 
@@ -143,17 +155,19 @@ completion. That scan is bounded to 100 pages per endpoint; a cursor cycle, prot
 page at the bound is an explicit non-success rather than a false `none` or `one`. Complete searches return
 `none`, `one`, or `many`; `none` and `many` exit nonzero instead of guessing.
 
-`reply` looks up the original delivery receipt by message id, verifies that the current sender is the
+`reply` looks up the original delivery receipt by code or full message id, verifies that the current sender is the
 original target using both endpoint id and thread id, and routes to the original sender through the private
 endpoint catalog. Use `--from-thread` together with `--from-endpoint` as an explicit validated sender
 override when `CODEX_THREAD_ID` is unavailable. The reply receives a new message id and sets its correlation
 id to the original message id; it never copies the original message body or trusts a socket path from
-message text.
+message text. If the code is missing or ambiguous, stop. Use a confirmed full `messageId` from
+the original receipt. Older builds require that full id. Keep both profiles on the same build.
 
 ### Envelope schema
 
-The reliable CLI model-visible input begins with `[agent-session-intercom/v2]`, followed by JSON with this
-shape:
+The CLI builds a version 2 envelope for every reliable delivery. Between configured profiles
+it displays the compact message shown above. For all other endpoints and for the exported
+`serializeEnvelopeV2`, the input begins with `[agent-session-intercom/v2]` followed by this JSON object.
 
 ```json
 {

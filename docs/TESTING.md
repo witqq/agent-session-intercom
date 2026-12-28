@@ -51,8 +51,11 @@ remain usable and visibly report non-persistence. Human-output cases distinguish
 discovery from a genuinely empty successful result. Reliable-delivery tests inject clocks, overload,
 dropped acknowledgments, and response gates to distinguish delivered/rejected/unknown, dedupe, TTL,
 explicit unknown retry, and concurrent owner/contender results. Cross-endpoint fixtures inspect the v2
-reply address. Two CLI processes exercise the shared ledger, reply correlation and mixed-case UUID
-retries after a lost acknowledgment. State tests cover legacy receipt spelling, conflicting keys and
+reply address. Paired CLI processes check the actual text at both turn methods, reply using the
+first line's code despite a quoted header, and check full UUID correlation in the receipt.
+Their temporary name table tests exact directory matching, ambiguous names and a rename during
+deduplication. Explicit profile sockets keep the compact message while a third server keeps JSON.
+The tests also exercise mixed-case UUID retries after a lost acknowledgment. State tests cover legacy receipt spelling, conflicting keys and
 repairable aliases. The contender test holds settlement until the competing caller finishes.
 Tests also distinguish a safely retryable lost pre-turn response from an uncertain invalid
 turn acknowledgment, and assert failed initialize attempts leave no open fake-server connection. Migration

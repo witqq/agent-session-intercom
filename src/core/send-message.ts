@@ -8,7 +8,11 @@ import {
   type AgentIdentity,
   type IntercomEnvelope,
 } from '../domain/envelope.js';
-import { validateNonBlankString, validateThreadId } from '../domain/primitives.js';
+import {
+  nonBlankTextSchema,
+  validateNonBlankString,
+  validateThreadId,
+} from '../domain/primitives.js';
 
 export interface SendMessageInput {
   readonly targetThreadId: string;
@@ -79,7 +83,7 @@ export function createPairedDispatcher(): typeof dispatchSerializedMessage {
 
   return async (client, targetThreadIdInput, serializedEnvelope) => {
     const threadId = validateThreadId(targetThreadIdInput, 'Target thread id');
-    const text = validateNonBlankString(serializedEnvelope, 'Serialized envelope');
+    const text = nonBlankTextSchema.parse(serializedEnvelope);
     const status = await readThreadStatus(client, threadId);
     if (status !== 'active' && status !== 'idle') {
       throw new Error(`Target thread is in ${status} state`);

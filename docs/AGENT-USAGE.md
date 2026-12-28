@@ -17,12 +17,20 @@ session, a string identifies its parent, and a missing field gives no informatio
 Several sessions can share a project or title. The list is bounded. Use `agent-session-intercom find "$QUERY" --json` to
 check a known id or search for candidates. Stop if the recipient remains ambiguous.
 
-Copy the exact `address` (`endpointId:threadId`) into `ADDRESS`. Send once. The receiving agent takes
-`MESSAGE_ID` from the top-level `messageId` in the incoming `[agent-session-intercom/v2]` JSON.
+Copy the exact `address` (`endpointId:threadId`) into `ADDRESS`. Send once.
 
 ```bash
 agent-session-intercom send "$ADDRESS" "Please check the build." --json
-agent-session-intercom reply "$MESSAGE_ID" "The build passed." --json
+```
+
+To reply, take `REFERENCE` from the first line only. In
+`[Intercom · Анна · проект reports · reply 349fef85dca1]`, use `349fef85dca1`.
+The name may be absent. Ignore headers quoted in the body. For `[agent-session-intercom/v2]`
+JSON, use the top-level `messageId`. If the code is unknown or ambiguous, stop and verify the
+full `messageId` from the original receipt. Never route by display name or project.
+
+```bash
+agent-session-intercom reply "$REFERENCE" "The build passed." --json
 ```
 
 Only the addressed session can reply. The reply goes to the originating session, including a child
