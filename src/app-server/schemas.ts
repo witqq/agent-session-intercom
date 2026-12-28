@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { nonBlankTextSchema } from '../domain/primitives.js';
 
 export const threadStatusSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('notLoaded') }).passthrough(),
@@ -20,6 +21,7 @@ export const threadSchema = z
   .object({
     id: z.string().min(1),
     name: z.string().nullable().optional(),
+    parentThreadId: nonBlankTextSchema.nullable().optional(),
     preview: z.string().optional(),
     cwd: z.string().nullable().optional(),
     createdAt: z.number().optional(),
@@ -35,9 +37,16 @@ export const threadListResultSchema = z.object({
 });
 
 export const threadReadResultSchema = z.object({ thread: threadSchema });
-export const turnStartResultSchema = z.object({
-  turn: z.object({ id: z.string().min(1) }).passthrough(),
+export const loadedThreadsSchema = z.object({
+  data: z.array(nonBlankTextSchema),
+  nextCursor: z.string().nullable(),
 });
-export const turnSteerResultSchema = z.object({ turnId: z.string().min(1) });
+export const latestTurnResultSchema = z.object({
+  data: z.tuple([turnSchema.extend({ id: nonBlankTextSchema })]),
+});
+export const turnStartResultSchema = z.object({
+  turn: z.object({ id: nonBlankTextSchema }).passthrough(),
+});
+export const turnSteerResultSchema = z.object({ turnId: nonBlankTextSchema });
 
 export type CodexThread = z.infer<typeof threadSchema>;

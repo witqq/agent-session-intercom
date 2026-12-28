@@ -159,8 +159,15 @@ export function deliveryRequestDigest(request: NormalizedDeliveryRequest): strin
   return createHash('sha256').update(stableStringify(request)).digest('hex');
 }
 
+// Legacy receipts retain their original spelling for reply correlation.
+export function messageIdKey(messageId: string): string {
+  return messageId.toLowerCase();
+}
+
+export const messageIdKeySchema = z.uuid().transform(messageIdKey);
+
 export function validateMessageId(value: string | undefined): string {
-  return z.uuid().parse(value ?? randomUUID());
+  return messageIdKeySchema.parse(value ?? randomUUID());
 }
 
 export function validateRetryPolicy(policy: RetryPolicy): RetryPolicy {

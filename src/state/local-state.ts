@@ -3,6 +3,7 @@ import { chmod, mkdir, open, readFile, rename, rm, writeFile } from 'node:fs/pro
 import { dirname } from 'node:path';
 import { z } from 'zod';
 import {
+  assertUsableAlias,
   contactSchema,
   MAX_CONTACTS,
   normalizeContactAlias,
@@ -14,6 +15,8 @@ import {
   assertMatchingDeliveryRequestDigest,
   deliveryRecordSchema,
   MAX_TTL_MS,
+  messageIdKey,
+  messageIdKeySchema,
   type DeliveryRecord,
   type DeliveryReservation,
   type DeliverySettlement,
@@ -283,6 +286,7 @@ export class LocalStateStore {
   public async renameContact(alias: string, newAlias: string): Promise<Contact> {
     const currentAlias = normalizeContactAlias(alias);
     const normalizedNewAlias = normalizeContactAlias(newAlias);
+    assertUsableAlias(normalizedNewAlias);
     return this.#withLock(async () => {
       const state = migrateToV3(await this.#readUnlocked());
       const contact = state.contacts.find((candidate) => candidate.alias === currentAlias);
@@ -379,7 +383,7 @@ export class LocalStateStore {
           ? { schemaVersion: 2, endpoints: current.endpoints, deliveries: [] }
           : current;
       const existingIndex = state.deliveries.findIndex(
-        (delivery) => delivery.messageId === validated.messageId,
+        (delivery) => messageIdKey(delivery.messageId) === validated.messageId,
       );
       const existing = state.deliveries[existingIndex];
       if (existing !== undefined) {
@@ -449,11 +453,11 @@ export class LocalStateStore {
   }
 
   public async getDelivery(messageId: string): Promise<DeliveryRecord | undefined> {
-    const validatedMessageId = z.uuid().parse(messageId);
+    const key = messageIdKeySchema.parse(messageId);
     const state = await this.read();
     return state.schemaVersion === 1
       ? undefined
-      : state.deliveries.find((delivery) => delivery.messageId === validatedMessageId);
+      : state.deliveries.find((delivery) => messageIdKey(delivery.messageId) === key);
   }
 
   public async settleDelivery(
@@ -462,7 +466,7 @@ export class LocalStateStore {
     settlement: DeliverySettlement,
     now: number,
   ): Promise<DeliveryRecord> {
-    const validatedMessageId = z.uuid().parse(messageId);
+    const key = messageIdKeySchema.parse(messageId);
     const validatedLeaseOwner = z.uuid().parse(leaseOwner);
     if (!Number.isFinite(now) || now < 0) {
       throw new Error('Settlement time is invalid');
@@ -473,7 +477,7 @@ export class LocalStateStore {
         throw new Error('Delivery reservation does not exist');
       }
       const index = state.deliveries.findIndex(
-        (delivery) => delivery.messageId === validatedMessageId,
+        (delivery) => messageIdKey(delivery.messageId) === key,
       );
       const record = state.deliveries[index];
       if (
@@ -727,7 +731,7 @@ function validateReserveDeliveryInput(input: ReserveDeliveryInput): ReserveDeliv
     throw new Error(`Delivery TTL must not exceed ${MAX_TTL_MS}ms`);
   }
   return {
-    messageId: z.uuid().parse(input.messageId),
+    messageId: messageIdKeySchema.parse(input.messageId),
     requestDigest: z
       .string()
       .regex(/^[a-f0-9]{64}$/)
@@ -778,14 +782,15 @@ function addDuplicateDeliveryIssues(
 ): void {
   const messageIds = new Set<string>();
   for (const [index, delivery] of deliveries.entries()) {
-    if (messageIds.has(delivery.messageId)) {
+    const key = messageIdKey(delivery.messageId);
+    if (messageIds.has(key)) {
       context.addIssue({
         code: 'custom',
         message: 'Delivery message ids must be unique',
         path: ['deliveries', index, 'messageId'],
       });
     }
-    messageIds.add(delivery.messageId);
+    messageIds.add(key);
   }
 }
 

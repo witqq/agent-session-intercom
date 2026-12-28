@@ -11,6 +11,9 @@ These rules augment the global agent instructions and define contracts specific 
   complete bounded membership proves one reachable endpoint; reject ambiguous or indeterminate selection.
 - Every sent message must use the versioned intercom envelope with sender metadata and an explicit reply
   address. Do not add an unwrapped send path.
+- In paired mode keep Codex profiles independent. Share only Intercom state. Include loaded sessions
+  when checking every reachable candidate, even for registered and explicitly selected sockets.
+  Never resume an unloaded target. Keep automatic retries within one invocation on the same turn.
 - Keep human output concise and keep JSON/NDJSON output stable, structured, and free of credentials,
   transcript bodies, and absolute home paths by default.
 
@@ -30,6 +33,8 @@ These rules augment the global agent instructions and define contracts specific 
 - Read `test-results/summary.json` and generated failure Markdown before rerunning failures.
 - Live tests are opt-in and strictly read-only. Never write a test that sends a message into a real session;
   verify every delivery path against the isolated fake Unix app-server.
+- Exercise paired delivery in separate CLI processes with two temporary profile homes. Scrub inherited
+  profile, socket and sender settings. Inspect actual turn requests and persisted receipts.
 - Run `pnpm verify` before a commit. Hooks are check-only; run `pnpm format` explicitly.
 
 ## Repository hygiene

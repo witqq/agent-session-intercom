@@ -3,10 +3,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { EnvironmentConfig } from '../../src/config/environment.js';
-import { resolveTarget } from '../../src/core/resolve-target.js';
+import { inspectThreadMembership, resolveTarget } from '../../src/core/resolve-target.js';
 import {
   AppServerClient,
   createEndpointCandidate,
+  discoverCompleteSessions,
   discoverSessions,
   intercomEnvelopeSchema,
   listThreads,
@@ -127,6 +128,106 @@ describe('existing Codex app-server transport', () => {
     expect(results).toHaveLength(4);
     expect(results.every((result) => result.status === 'reachable')).toBe(true);
     expect(peakConnections).toBe(2);
+  });
+
+  it.each(['display', 'complete', 'probe', 'membership'] as const)(
+    '%s discovery gives connected thread/list requests their independent request budget',
+    async (mode) => {
+      let releaseResponse!: () => void;
+      const responseGate = new Promise<void>((resolve) => {
+        releaseResponse = resolve;
+      });
+      let observeRequest!: () => void;
+      const requestObserved = new Promise<void>((resolve) => {
+        observeRequest = resolve;
+      });
+      server = await startFakeAppServer({
+        threadStatus: 'idle',
+        threadListPages: [['thread-target']],
+        responseGates: { 'thread/list': responseGate },
+        onRequest: (request) => {
+          if (request.method === 'thread/list') observeRequest();
+        },
+      });
+      const candidate = await createEndpointCandidate(server.socketPath, 'registered');
+      const bounds = { requestTimeoutMs: 2_000, discoveryTimeoutMs: 100 };
+      const environment: EnvironmentConfig = {
+        codexHome: tmpdir(),
+        defaultSocketPath: server.socketPath,
+        socketPath: server.socketPath,
+        socketSource: 'default',
+        statePath: join(tmpdir(), 'unused-intercom-state.json'),
+        defaultProjectName: 'test',
+        discoveryConcurrency: 1,
+        ...bounds,
+      };
+      const operation =
+        mode === 'membership'
+          ? inspectThreadMembership([candidate], 'thread-target', environment)
+          : mode === 'complete'
+            ? discoverCompleteSessions({ candidates: [candidate], ...bounds })
+            : mode === 'probe'
+              ? probeEndpoint(candidate, bounds).then((result) => [result])
+              : discoverSessions({ candidates: [candidate], ...bounds });
+      try {
+        await Promise.race([
+          requestObserved,
+          operation.then(() => {
+            throw new Error('Discovery completed before reaching the thread/list response gate');
+          }),
+        ]);
+        // The server holds a real response until the connection budget has elapsed.
+        await new Promise<void>((resolve) => setTimeout(resolve, 120));
+        releaseResponse();
+        const results = await operation;
+        expect(results[0]).toMatchObject({
+          status: mode === 'membership' ? 'found' : 'reachable',
+          ...(mode === 'complete' ? { complete: true } : {}),
+        });
+        expect(server.requests.map((request) => request.method)).toEqual([
+          'initialize',
+          'initialized',
+          'thread/list',
+        ]);
+      } finally {
+        releaseResponse();
+      }
+    },
+  );
+
+  it('keeps a stalled initialize handshake within the discovery connection budget', async () => {
+    let releaseInitialize!: () => void;
+    const initializeGate = new Promise<void>((resolve) => {
+      releaseInitialize = resolve;
+    });
+    let releaseTimer: NodeJS.Timeout | undefined;
+    let activeConnections = 0;
+    server = await startFakeAppServer({
+      threadStatus: 'idle',
+      initializeGate,
+      onRequest: (request) => {
+        if (request.method === 'initialize') {
+          releaseTimer = setTimeout(releaseInitialize, 120);
+        }
+      },
+      onConnectionChange: (change) => {
+        activeConnections += change;
+      },
+    });
+    const candidate = await createEndpointCandidate(server.socketPath, 'registered');
+    try {
+      const results = await discoverSessions({
+        candidates: [candidate],
+        requestTimeoutMs: 2_000,
+        discoveryTimeoutMs: 100,
+      });
+      expect(results[0]).toMatchObject({ status: 'unreachable' });
+      expect(server.requests.map((request) => request.method)).toEqual(['initialize']);
+      expect(activeConnections).toBe(0);
+    } finally {
+      clearTimeout(releaseTimer);
+      releaseInitialize();
+    }
   });
 
   it.each([0, 17])(

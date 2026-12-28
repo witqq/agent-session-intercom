@@ -18,7 +18,10 @@
 
 ## Protocol and safety
 
-- [ ] Active delivery supplies the observed `expectedTurnId`; idle/not-loaded delivery does not steer.
+- [ ] Active delivery supplies the observed `expectedTurnId`. Idle delivery starts a turn. Paired
+      delivery refuses unloaded threads and does not switch turns on overload.
+- [ ] Both paired homes see loaded-only threads and use one private Intercom ledger for replies and
+      duplicate detection, including mixed-case UUIDs. Independent Codex data stays separate.
 - [ ] Every message contains sender metadata and a reply address.
 - [ ] Every v2 sender/reply address contains the independently resolved source endpoint and thread.
 - [ ] Delivery returns only delivered/rejected/unknown; only delivered exits zero.
@@ -34,8 +37,8 @@
       is full.
 - [ ] Endpoint registry state is versioned, user-private, atomic, and safe under concurrent writers.
 - [ ] Contact aliases are normalized, unique, explicitly renamed, and never silently rebound.
-- [ ] `who` uses bounded summary discovery; non-alias `find` proves every reachable endpoint scan complete
-      or fails explicitly. Both reject ambiguity and never load transcript bodies.
+- [ ] `who` shows bounded summaries and profile roles in paired mode. Non-alias `find` proves every
+      reachable scan complete or fails explicitly. Neither requests turn history.
 - [ ] Contact refresh indexes observations before locking and passes the representative large-set threshold.
 - [ ] Reply authorization compares endpoint plus thread and resolves its destination only through the
       private endpoint catalog.

@@ -263,18 +263,25 @@ describe('CLI machine contract', () => {
       server.socketPath,
       '--json',
     ]);
-    const { stdout: sendOutput } = await runCli([
-      'send',
-      'thread-target',
-      'test-only message',
-      '--from-thread',
-      'thread-sender',
-      '--from-endpoint',
-      sourceEndpointId,
-      '--socket',
-      server.socketPath,
-      '--json',
-    ]);
+    const paired = isolatedEnvironment({
+      AGENT_SESSION_INTERCOM_PROFILES: `${testCodexHome}:${join(testCodexHome, 'peer')}`,
+      CODEX_APP_SERVER_SOCKET: server.socketPath,
+    });
+    const { stdout: sendOutput } = await runCli(
+      [
+        'send',
+        'thread-target',
+        'test-only message',
+        '--from-thread',
+        'thread-sender',
+        '--from-endpoint',
+        sourceEndpointId,
+        '--socket',
+        server.socketPath,
+        '--json',
+      ],
+      paired,
+    );
 
     expect(JSON.parse(sessionsOutput)).toMatchObject({
       endpoints: [{ status: 'reachable', registration: 'registry-full' }],
@@ -553,7 +560,7 @@ describe('CLI machine contract', () => {
     const hiddenPages = Array.from({ length: 5 }, (_, page) =>
       Array.from({ length: 100 }, (_, index) => `thread-filler-${page}-${index}`),
     );
-    const second = await createDeliveryServer({
+    const second = await createFakeServer({
       threadStatus: 'idle',
       threadListPages: [...hiddenPages, [targetThreadId]],
     });
@@ -969,6 +976,19 @@ describe('CLI machine contract', () => {
 });
 
 describe('CLI address book and reply workflow', () => {
+  it('blocks aliases that could redirect a copied address or a bare UUID', async () => {
+    const server = await createDeliveryServer({ threadStatus: 'idle' });
+    const id = endpointIdForCanonicalPath(await realpath(server.socketPath));
+    const address = `${id}:thread-sender`;
+    const env = isolatedEnvironment({ CODEX_APP_SERVER_SOCKET: server.socketPath });
+    await runCli(['contacts', 'add', 'reviewer', address], env);
+    for (const alias of [address, randomUUID()]) {
+      const failure = await rejectedCli(['contacts', 'rename', 'reviewer', alias]);
+      expect(failure.stderr).toContain('cannot be a session address or UUID');
+    }
+    expectOnlyDiscoveryRequests();
+  });
+
   it('persists contact add, rename, remove and resolves exact aliases across two endpoints', async () => {
     const first = await createFakeServer({
       threadStatus: 'idle',
@@ -1433,6 +1453,7 @@ function isolatedEnvironment(overrides: NodeJS.ProcessEnv = {}): NodeJS.ProcessE
   delete environment.FORCE_COLOR;
   delete environment.CODEX_APP_SERVER_SOCKET;
   delete environment.CODEX_THREAD_ID;
+  delete environment.AGENT_SESSION_INTERCOM_PROFILES;
   delete environment.AGENT_SESSION_INTERCOM_SOURCE_ENDPOINT;
   delete environment.AGENT_SESSION_INTERCOM_STATE_PATH;
   delete environment.AGENT_SESSION_INTERCOM_TIMEOUT_MS;

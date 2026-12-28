@@ -73,6 +73,9 @@ export function buildPeerSummaries(
       ...(observation.displayLabel === undefined ? {} : { displayLabel: observation.displayLabel }),
       ...(observation.lastSeenAt === undefined ? {} : { lastSeenAt: observation.lastSeenAt }),
       ...(session === undefined ? {} : { status: session.thread.status.type }),
+      ...(session?.thread.parentThreadId === undefined
+        ? {}
+        : { parentThreadId: session.thread.parentThreadId }),
       live: true,
     });
   }

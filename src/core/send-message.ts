@@ -1,7 +1,7 @@
+import { ZodError } from 'zod';
 import { AppServerRequestError, type AppServerClient } from '../app-server/client.js';
 import { turnStartResultSchema, turnSteerResultSchema } from '../app-server/schemas.js';
-import { readThread } from '../app-server/threads.js';
-import { ZodError } from 'zod';
+import { readActiveTurnId, readThread, readThreadStatus } from '../app-server/threads.js';
 import {
   createEnvelope,
   serializeEnvelope,
@@ -51,7 +51,6 @@ export async function dispatchSerializedMessage(
   const targetThreadId = validateThreadId(targetThreadIdInput, 'Target thread id');
   const validatedEnvelope = validateNonBlankString(serializedEnvelope, 'Serialized envelope');
   const thread = await readTargetThread(client, targetThreadId);
-  const appServerInput = [{ type: 'text', text: validatedEnvelope }];
 
   if (thread.status.type === 'active') {
     const activeTurn = [...(thread.turns ?? [])]
@@ -60,20 +59,7 @@ export async function dispatchSerializedMessage(
     if (activeTurn === undefined) {
       throw new Error('Target thread is active but has no in-progress turn id');
     }
-    const result = parseTurnResponse(
-      'turn/steer',
-      turnSteerResultSchema,
-      await client.request('turn/steer', {
-        threadId: targetThreadId,
-        expectedTurnId: activeTurn.id,
-        input: appServerInput,
-      }),
-    );
-    return {
-      acceptedBy: 'turn/steer',
-      targetThreadId,
-      turnId: result.turnId,
-    };
+    return dispatchTurn(client, targetThreadId, validatedEnvelope, activeTurn.id);
   }
 
   if (thread.status.type === 'systemError') {
@@ -82,6 +68,62 @@ export async function dispatchSerializedMessage(
 
   if (thread.status.type === 'notLoaded') {
     await client.request('thread/resume', { threadId: targetThreadId });
+  }
+  return dispatchTurn(client, targetThreadId, validatedEnvelope);
+}
+
+/** Create once per logical delivery so an overload retry cannot switch to a different turn. */
+export function createPairedDispatcher(): typeof dispatchSerializedMessage {
+  let target: { threadId: string; status: 'active' | 'idle' } | undefined;
+  let expectedTurnId: string | undefined;
+
+  return async (client, targetThreadIdInput, serializedEnvelope) => {
+    const threadId = validateThreadId(targetThreadIdInput, 'Target thread id');
+    const text = validateNonBlankString(serializedEnvelope, 'Serialized envelope');
+    const status = await readThreadStatus(client, threadId);
+    if (status !== 'active' && status !== 'idle') {
+      throw new Error(`Target thread is in ${status} state`);
+    }
+    target ??= { threadId, status };
+    if (threadId !== target.threadId || status !== target.status) {
+      throw new Error('Target thread or activity changed during delivery');
+    }
+    if (status === 'active') {
+      const turnId = await readActiveTurnId(client, threadId);
+      expectedTurnId ??= turnId;
+      if (turnId !== expectedTurnId) {
+        throw new Error('Active turn changed during delivery');
+      }
+    }
+    return dispatchTurn(client, threadId, text, expectedTurnId);
+  };
+}
+
+async function dispatchTurn(
+  client: AppServerClient,
+  targetThreadId: string,
+  text: string,
+  expectedTurnId?: string,
+): Promise<AppServerAcceptance> {
+  const appServerInput = [{ type: 'text', text }];
+  if (expectedTurnId !== undefined) {
+    const result = parseTurnResponse(
+      'turn/steer',
+      turnSteerResultSchema,
+      await client.request('turn/steer', {
+        threadId: targetThreadId,
+        expectedTurnId,
+        input: appServerInput,
+      }),
+    );
+    if (result.turnId !== expectedTurnId) {
+      throw new AppServerRequestError('turn/steer', 'post-dispatch');
+    }
+    return {
+      acceptedBy: 'turn/steer',
+      targetThreadId,
+      turnId: result.turnId,
+    };
   }
 
   const result = parseTurnResponse(

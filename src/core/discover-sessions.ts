@@ -3,6 +3,7 @@ import { AppServerClient } from '../app-server/client.js';
 import type { CodexThread } from '../app-server/schemas.js';
 import {
   listThreads,
+  includeLoadedThreads,
   scanThreadCatalog,
   type ListThreadsOptions,
   validateThreadListLimit,
@@ -22,7 +23,8 @@ import {
   type EndpointRegistrationStatus,
 } from './register-endpoint.js';
 
-export const MAX_DISCOVERY_ENDPOINTS = 64;
+// 62 registered endpoints, two profiles, an environment socket and a one-off override.
+export const MAX_DISCOVERY_ENDPOINTS = 66;
 
 export interface CollectEndpointCandidatesOptions {
   readonly environment: EnvironmentConfig;
@@ -49,6 +51,7 @@ export interface DiscoveredSession {
 
 export interface EndpointDiscoveryResult {
   readonly endpointId: string;
+  readonly profile?: EndpointCandidate['profile'];
   readonly source: EndpointSource;
   readonly label?: string;
   readonly status: 'reachable' | 'unreachable';
@@ -71,6 +74,7 @@ export async function collectEndpointCandidates(
   const inputs: Array<{
     socketPath: string;
     source: EndpointSource;
+    profile?: 'current' | 'peer';
     label?: string;
   }> = [];
   for (const socketPath of options.explicitSocketPaths ?? []) {
@@ -80,7 +84,15 @@ export async function collectEndpointCandidates(
     inputs.push({
       socketPath: options.environment.defaultSocketPath,
       source: 'default',
+      ...(options.environment.peerSocketPath ? { profile: 'current' as const } : {}),
     });
+    if (options.environment.peerSocketPath !== undefined) {
+      inputs.push({
+        socketPath: options.environment.peerSocketPath,
+        source: 'environment',
+        profile: 'peer',
+      });
+    }
     if (options.environment.environmentSocketPath !== undefined) {
       inputs.push({
         socketPath: options.environment.environmentSocketPath,
@@ -100,11 +112,17 @@ export async function collectEndpointCandidates(
   const candidates = new Map<string, EndpointCandidate>();
   for (const input of inputs) {
     const candidate = await createEndpointCandidate(input.socketPath, input.source, input.label);
-    if (!candidates.has(candidate.endpointId)) {
+    const existing = candidates.get(candidate.endpointId);
+    if (input.profile && !existing?.profile) {
+      candidates.set(candidate.endpointId, { ...(existing ?? candidate), profile: input.profile });
+    } else if (!existing) {
       candidates.set(candidate.endpointId, candidate);
     }
   }
-  return [...candidates.values()];
+  const selected = [...candidates.values()];
+  return options.environment.peerSocketPath
+    ? selected.map((candidate) => ({ ...candidate, includeLoaded: true }))
+    : selected;
 }
 
 export async function discoverSessions(
@@ -211,18 +229,22 @@ async function probeCandidate(
 ): Promise<EndpointDiscoveryResult> {
   const client = new AppServerClient({
     socketPath: candidate.socketPath,
-    requestTimeoutMs: Math.min(options.requestTimeoutMs, options.discoveryTimeoutMs),
+    requestTimeoutMs: options.requestTimeoutMs,
     connectTimeoutMs: options.discoveryTimeoutMs,
   });
   try {
     await client.connect();
-    const threads = await listThreads(client, {
+    const indexed = await listThreads(client, {
       ...(options.limit === undefined ? {} : { limit: options.limit }),
       ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
       ...(options.searchTerm === undefined ? {} : { searchTerm: options.searchTerm }),
     });
+    const threads = candidate.includeLoaded
+      ? await includeLoadedThreads(client, indexed, options)
+      : indexed;
     return {
       endpointId: candidate.endpointId,
+      profile: candidate.profile,
       source: candidate.source,
       ...(candidate.label === undefined ? {} : { label: candidate.label }),
       status: 'reachable',
@@ -233,14 +255,7 @@ async function probeCandidate(
       })),
     };
   } catch (error) {
-    return {
-      endpointId: candidate.endpointId,
-      source: candidate.source,
-      ...(candidate.label === undefined ? {} : { label: candidate.label }),
-      status: 'unreachable',
-      sessions: [],
-      error: error instanceof Error ? error : new Error(String(error)),
-    };
+    return unreachableResult(candidate, error);
   } finally {
     await client.close();
   }
@@ -255,7 +270,7 @@ async function probeCompleteCandidate(
 ): Promise<EndpointDiscoveryResult> {
   const client = new AppServerClient({
     socketPath: candidate.socketPath,
-    requestTimeoutMs: Math.min(options.requestTimeoutMs, options.discoveryTimeoutMs),
+    requestTimeoutMs: options.requestTimeoutMs,
     connectTimeoutMs: options.discoveryTimeoutMs,
   });
   try {
@@ -266,17 +281,31 @@ async function probeCompleteCandidate(
   }
   try {
     const catalog = await scanThreadCatalog(client);
+    const threads =
+      candidate.includeLoaded && catalog.status === 'complete'
+        ? await includeLoadedThreads(client, catalog.threads)
+        : catalog.threads;
     return {
       endpointId: candidate.endpointId,
+      profile: candidate.profile,
       source: candidate.source,
       ...(candidate.label === undefined ? {} : { label: candidate.label }),
       status: 'reachable',
       complete: catalog.status === 'complete',
-      sessions: catalog.threads.map((thread) => ({
+      sessions: threads.map((thread) => ({
         endpointId: candidate.endpointId,
         address: formatSessionAddress(candidate.endpointId, thread.id),
         thread,
       })),
+    };
+  } catch {
+    return {
+      endpointId: candidate.endpointId,
+      profile: candidate.profile,
+      source: candidate.source,
+      status: 'reachable',
+      complete: false,
+      sessions: [],
     };
   } finally {
     await client.close();
@@ -286,6 +315,7 @@ async function probeCompleteCandidate(
 function unreachableResult(candidate: EndpointCandidate, error: unknown): EndpointDiscoveryResult {
   return {
     endpointId: candidate.endpointId,
+    profile: candidate.profile,
     source: candidate.source,
     ...(candidate.label === undefined ? {} : { label: candidate.label }),
     status: 'unreachable',
@@ -339,10 +369,21 @@ function applyGlobalLimit(
   results: readonly EndpointDiscoveryResult[],
   limit: number,
 ): EndpointDiscoveryResult[] {
+  // Allocate one row per non-empty endpoint each round, retaining local recency order.
+  const counts = new Map<EndpointDiscoveryResult, number>();
   let remaining = limit;
-  return results.map((result) => {
-    const sessions = result.sessions.slice(0, remaining);
-    remaining -= sessions.length;
-    return { ...result, sessions };
-  });
+  for (let row = 0; remaining > 0; row += 1) {
+    const before = remaining;
+    for (const result of results) {
+      if (result.sessions.length <= row) continue;
+      counts.set(result, row + 1);
+      remaining -= 1;
+      if (remaining === 0) break;
+    }
+    if (remaining === before) break;
+  }
+  return results.map((result) => ({
+    ...result,
+    sessions: result.sessions.slice(0, counts.get(result) ?? 0),
+  }));
 }

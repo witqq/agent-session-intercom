@@ -53,11 +53,16 @@ The client connects to `ws+unix://<socket>:/rpc` with WebSocket compression disa
 local numeric id and a bounded timeout. Responses are correlated by id; notifications are ignored unless
 a future public subscription API explicitly handles them. If the initialize handshake fails after the
 socket opens, the client closes that partial connection before returning the error.
+The connection timeout bounds both opening the socket and the initialize request; the handshake uses
+the smaller of the connection and request budgets. After initialization, requests use the configured
+request timeout independently of the connection timeout. Discovery therefore retains its short
+connection/handshake budget without shortening requests to an already-connected healthy endpoint.
 
 ## Discovery and addressing
 
-The endpoint catalog combines the default Codex control socket, an optional environment socket, explicit
-command input, and a private persistent registry. Paths are canonicalized and hashed into stable ids before
+The endpoint catalog combines the default Codex control socket, a configured peer, an optional
+environment socket, explicit command input and a private persistent registry. Discovery accepts
+up to 66 candidates including 62 registry entries. Paths are canonicalized and hashed into stable ids before
 de-duplication. Custom filesystem paths cannot be enumerated safely; a successful explicit `--socket`
 connection or `endpoints add` makes one durable. Environment-only input remains ephemeral. Endpoint-only
 state starts as schema v1. The first delivery reservation migrates it atomically to schema v2, preserving
@@ -69,14 +74,25 @@ writers retain both changes; a stale lock is reclaimed only after its recorded p
 Discovery creates one client per candidate and bounds candidate count, concurrency, connection/request
 timeouts, and result count. A stale or unresponsive candidate produces a redacted unreachable result while
 other workers continue.
-`thread/list` returns session summaries without loading histories. Filters are passed to every reachable
-app-server, pagination observes the caller's limit, and a final global limit is applied. A session's
-machine address is endpoint id plus thread id. Human titles, project names, and search fragments are
+`loadEnvironment` resolves the [ordered profile pair](DEVELOPMENT.md#pair-two-profiles). Both homes
+use one Intercom state file and lock under the first home. A separate state file under the second
+home blocks pairing. Outside the pair, state remains scoped to the caller's home. Roles `current`
+and `peer` describe the configured homes. They do not prove sender identity.
+
+`thread/list` reads the server index with `useStateDbOnly`. Paired discovery also includes
+`thread/loaded/list` on every selected candidate, including explicit and registered sockets.
+It reads missing metadata with `thread/read` and `includeTurns: false`. Neither discovery path requests
+turn history. Outside paired mode, the index can omit in-memory sessions. Filters are passed to the
+server and applied to loaded summaries. Loaded entries come first in paired display, and a global
+limit allocates rows to nonempty endpoints in rounds. In paired mode `who` lists active and idle
+sessions plus known contacts. `sessions` also includes unloaded entries. A live summary may show
+`parentThreadId`, with null indicating a top-level thread. Contact refresh does not persist this field.
+
+A session's machine address is endpoint id plus thread id. Human titles, project names, and search fragments are
 discovery aids and must not silently resolve an ambiguous target. `send` resolves a composite address
 directly through the validated catalog. A bare thread id is usable when complete endpoint membership
-scanning finds one endpoint, rejects when more than one endpoint matches, and retains the configured
-single-socket fallback when no match exists. Explicit `--socket` remains an unambiguous compatibility
-override.
+scanning finds exactly one matching reachable endpoint. Missing, duplicate and indeterminate results
+fail. Explicit `--socket` selects a verified destination directly.
 
 Bare-thread routing does not use capped display summaries as a membership oracle. It independently
 paginates every reachable candidate until the exact id is found or absence is proven. Cyclic pagination,
@@ -99,15 +115,18 @@ contacts with bounded live summaries. `find` resolves a unique durable alias dir
 queries it scans each reachable endpoint independently through at most 100 pages and returns explicit
 zero/one/many safe matches only when every reachable scan completed. A cursor cycle, malformed/protocol
 failure, oversized page, or remaining cursor at the safety bound is indeterminate and fails rather than
-turning a partial catalog into false uniqueness or absence. Neither command calls `thread/read` or loads
-turns/transcripts.
+turning a partial catalog into false uniqueness or absence. The loaded list has its own 100-page
+bound. In pair mode an indexed miss must also be checked against the loaded list for sender and
+target resolution.
 
 Contact refresh validates and indexes observations once by canonical endpoint-plus-thread address before
 acquiring the state lock. The locked transaction then performs one direct lookup per contact, so complete
 catalog size and contact count compose linearly rather than multiplying into a nested scan. Duplicate live
 observations preserve the first observed value, matching the earlier refresh semantics.
 
-Target resolution checks an exact contact alias before composite or bare-thread routing. The alias yields
+New aliases cannot be UUIDs or session addresses. Older conflicting names remain readable for rename
+or removal, but exact lookup fails closed. `find` checks a full address against both components and
+a UUID against thread ids. Other queries support partial metadata matches. An exact alias yields
 only a canonical endpoint id and thread id; the socket is resolved from the configured/private endpoint
 catalog. A stale contact therefore remains findable but delivery fails through the normal safe endpoint or
 connection error rather than trusting contact text as a path.
@@ -128,7 +147,22 @@ requests still pass through normal authorization and atomic reservation; conflic
 later routing or reachability failure. Durable schema-v2 state enforces the same seven-day TTL ceiling as
 the request API and requires one unique ledger record per message id.
 
-For each authorized attempt, the sender calls `thread/read` with turns included.
+Message UUID comparisons ignore case. New ids are stored in lowercase. Existing records retain
+their spelling for reply correlation. If two stored keys collide, the store refuses the ambiguous
+state without rewriting it. Preserve the file for review before any recovery.
+
+For paired CLI delivery, `send` and `reply` each create one dispatcher per logical message. It reads
+`thread/read` with turns excluded and checks the returned thread id. For an active thread it requests
+one descending summary from `thread/turns/list` and requires an in-progress id before `turn/steer`.
+It supplies that id as `expectedTurnId`. Automatic retries retain the observed activity and turn id
+within one invocation. An explicit `--retry-unknown` creates a new dispatcher. An unknown receipt
+has no confirmed turn id, so the new attempt can target a later turn.
+An idle thread receives `turn/start`. There is no atomic idle precondition between inspection and start.
+Unloaded and failed targets are refused. After handing a turn request to WebSocket, loss of the
+response or a mismatched turn acknowledgment gives `unknown` even if the write callback is pending.
+
+Outside the pair and for the low-level `dispatchSerializedMessage` API, the sender calls
+`thread/read` with turns included.
 
 - `active`: locate the newest `inProgress` turn and call `turn/steer` with `expectedTurnId`.
 - `idle`: call `turn/start`.
