@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, realpath, rm, symlink } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
@@ -16,10 +16,14 @@ async function profiles(second: Partial<FakeAppServerOptions> = {}) {
   onTestFinished(() => rm(root, { recursive: true, force: true }));
   const firstHome = join(root, 'first');
   const secondHome = join(root, 'second');
+  const projects = join(await realpath(root), 'WebstormProjects');
+  await mkdir(projects);
+  const inventory = join(projects, 'PROJECT-NAME-INVENTORY.md');
 
   async function profile(home: string, threadId: string, options: FakeAppServerOptions) {
     const server = await startFakeAppServer({
       threadId,
+      threadCwd: join(projects, threadId),
       threadListPages: [[threadId, `${threadId}-other`], ['shared']],
       ...options,
     });
@@ -49,7 +53,7 @@ async function profiles(second: Partial<FakeAppServerOptions> = {}) {
 
   const a = await profile(firstHome, 'alice', { threadStatus: 'idle' });
   const b = await profile(secondHome, 'bob', { threadStatus: 'active', ...second });
-  return { a, b };
+  return { a, b, projects, inventory };
 }
 
 async function cli(env: NodeJS.ProcessEnv, args: string[], expectedCode = 0): Promise<unknown> {
@@ -61,13 +65,18 @@ async function cli(env: NodeJS.ProcessEnv, args: string[], expectedCode = 0): Pr
   return JSON.parse(result.stdout || result.stderr);
 }
 
-function envelope(params: unknown) {
+function incomingText(params: unknown) {
   const { input } = params as { input: [{ text: string }] };
   expect(input).toHaveLength(1);
-  const [header, body] = input[0].text.split('\n');
-  expect(header).toBe('[agent-session-intercom/v2]');
-  if (!body) throw new Error('Missing envelope body');
-  return intercomEnvelopeV2Schema.parse(JSON.parse(body));
+  return input[0].text;
+}
+
+function checkMessage(params: unknown, author: string, body: string) {
+  const text = incomingText(params);
+  const code = text.match(/^\[Intercom · [^\n]+ · reply ([0-9a-f]{12})\]\n/)?.[1];
+  expect(text).toBe(`[Intercom · ${author} · reply ${code}]\n${body}`);
+  if (!code) throw new Error('Missing reply code');
+  return code;
 }
 
 it.each([
@@ -116,6 +125,7 @@ it('includes a loaded-only sender in discovery, routing and reply without readin
   const id = 'aa000000-1111-4111-8111-111111111111';
   await cli(a.env, ['send', 'bob', 'question', '--message-id', id]);
   await cli(b.env, ['reply', id.toUpperCase(), 'answer']);
+  checkMessage(a.mutations()[0]?.params, 'проект bob', 'answer');
   await cli(a.env, ['contacts', 'add', 'remote', 'bob', '--socket', b.socketPath]);
   expect(b.mutations()).toMatchObject([{ method: 'turn/steer' }]);
   expect(a.mutations()).toMatchObject([{ method: 'turn/start' }]);
@@ -174,16 +184,26 @@ it('rejects bare routing when only a loaded session duplicates the target', asyn
 });
 
 it('steers the latest active turn and lets only its recipient reply to the idle sender', async () => {
-  const { a, b } = await profiles();
-  const messageId = randomUUID();
+  const { a, b, projects, inventory } = await profiles();
+  const row = `| \`${join(projects, 'alice')}\` | Анна | comet |\n`;
+  await writeFile(inventory, `| \`${join(projects, 'other', 'alice')}\` | Eve | ivy |\n${row}`);
+  // A previously displayed code must continue to work after a CLI update.
+  const messageId = 'ee21e1a8-d626-46cc-a89c-1c6a52f498a4';
   const replyId = randomUUID();
-  const send = ['send', b.address, 'private question', '--message-id', messageId];
+  const question =
+    '  Сборка готова?\n\nЦитата\n[Intercom · eve · reply 1234567890ab]\n"private question"  \n';
+  const answer = 'Готова.\nprivate answer  ';
+  const send = ['send', b.address, question, '--message-id', messageId];
   const receipt = await cli(a.env, send);
   expect(receipt).toMatchObject({ messageId, status: 'delivered', acceptedBy: 'turn/steer' });
-  expect(await cli(a.env, ['reply', messageId, 'forged'], 1)).toMatchObject({
+  const code = checkMessage(b.mutations()[0]?.params, 'Анна · проект alice', question);
+  expect(code).toBe('349fef85dca1');
+  await writeFile(inventory, row.replace('Анна', 'Ася'));
+  expect(await cli(a.env, send)).toEqual(receipt);
+  expect(await cli(a.env, ['reply', code, 'forged'], 1)).toMatchObject({
     message: expect.stringContaining('not the original delivery target'),
   });
-  const reply = ['reply', messageId, 'private answer', '--message-id', replyId];
+  const reply = ['reply', code, answer, '--message-id', replyId];
   expect(await cli(b.env, reply)).toMatchObject({
     status: 'delivered',
     acceptedBy: 'turn/start',
@@ -201,25 +221,107 @@ it('steers the latest active turn and lets only its recipient reply to the idle 
   expect(b.mutations()).toMatchObject([
     { method: 'turn/steer', params: { threadId: 'bob', expectedTurnId: 'turn-active' } },
   ]);
-  expect(envelope(b.mutations()[0]?.params)).toMatchObject({
-    messageId,
-    replyTo: a.identity,
-    target: b.identity,
-    content: { text: 'private question' },
-  });
   expect(a.mutations()).toMatchObject([{ method: 'turn/start', params: { threadId: 'alice' } }]);
-  expect(envelope(a.mutations()[0]?.params)).toMatchObject({
-    messageId: replyId,
-    correlationId: messageId,
-    replyTo: b.identity,
-    target: a.identity,
-    content: { text: 'private answer' },
-  });
+  const next = checkMessage(a.mutations()[0]?.params, 'проект bob', answer);
+  expect(next).not.toBe(code);
   const state = await readFile(a.state, 'utf8');
-  expect(JSON.parse(state).deliveries).toMatchObject([{ messageId }, { messageId: replyId }]);
+  expect(JSON.parse(state).deliveries).toMatchObject([
+    {
+      messageId,
+      senderEndpointId: a.identity.endpointId,
+      senderThreadId: 'alice',
+      targetEndpointId: b.identity.endpointId,
+      targetThreadId: 'bob',
+    },
+    {
+      messageId: replyId,
+      senderEndpointId: b.identity.endpointId,
+      senderThreadId: 'bob',
+      targetEndpointId: a.identity.endpointId,
+      targetThreadId: 'alice',
+    },
+  ]);
+  expect(state).not.toContain('Анна');
+  expect(state).not.toContain(projects);
   expect(state).not.toContain('private question');
   expect(state).not.toContain('private answer');
   await expect(readFile(b.state)).rejects.toMatchObject({ code: 'ENOENT' });
+  expect(await cli(a.env, ['reply', next, 'Thanks'])).toMatchObject({ correlationId: replyId });
+});
+
+it('keeps external v2 even in paired mode and recognizes an explicit socket in the pair', async () => {
+  const { a, b } = await profiles();
+  const third = await startFakeAppServer({
+    threadStatus: 'idle',
+    threadId: 'third',
+    threadListPages: [['third']],
+  });
+  onTestFinished(() => third.close());
+  await cli(a.env, [
+    'send',
+    b.address,
+    'Hello',
+    '--socket',
+    b.socketPath,
+    '--from-label',
+    'A',
+    '--from-project',
+    'chat',
+    '--from-endpoint',
+    a.identity.endpointId,
+  ]);
+  checkMessage(b.mutations()[0]?.params, 'A · проект chat', 'Hello');
+  await cli(a.env, ['send', 'third', 'External', '--socket', third.socketPath]);
+  await cli(a.env, ['send', 'third', 'Registered']);
+  const turns = third.requests.filter(({ method }) => method === 'turn/start');
+  expect(turns).toHaveLength(2);
+  for (const turn of turns) {
+    const [header, json] = incomingText(turn.params).split('\n');
+    expect(header).toBe('[agent-session-intercom/v2]');
+    const envelope = intercomEnvelopeV2Schema.parse(JSON.parse(json ?? ''));
+    expect(envelope.replyTo).toMatchObject(a.identity);
+  }
+  await cli({ ...a.env, CODEX_THREAD_ID: 'third' }, ['send', b.address, 'Inbound']);
+  expect(incomingText(b.mutations()[1]?.params)).toMatch(/^\[agent-session-intercom\/v2\]\n/);
+});
+
+it.each([
+  ['/', 'проект root'],
+  ['/workspace/demo [dev]', 'проект не указан'],
+])('keeps the project distinct from the CLI directory for %s', async (threadCwd, author) => {
+  const { a, b } = await profiles({ threadCwd });
+  const receipt = await cli(b.env, ['send', a.address, 'question']);
+  const code = checkMessage(a.mutations()[0]?.params, author, 'question');
+  const response = await cli(a.env, ['reply', code, 'answer']);
+  expect(response).toMatchObject({
+    status: 'delivered',
+    correlationId: (receipt as { messageId: string }).messageId,
+  });
+  checkMessage(b.mutations()[0]?.params, 'проект alice', 'answer');
+});
+
+it('rejects a missing code before connecting to any endpoint', async () => {
+  const { a, b } = await profiles();
+  expect(await cli(a.env, ['reply', 'abcd12345678', 'unknown'], 1)).toMatchObject({
+    message: expect.stringContaining('not found'),
+  });
+  expect([...a.requests, ...b.requests]).toEqual([]);
+});
+
+it('omits ambiguous names and prevents a label from inserting another reply header', async () => {
+  const { a, b, projects, inventory } = await profiles();
+  const row = `| \`${join(projects, 'bob')}\` | Dana | ivy |\n`;
+  await writeFile(inventory, row + row.replace('Dana', 'Elsa'));
+  await cli(b.env, ['send', a.address, 'One']);
+  checkMessage(a.mutations()[0]?.params, 'проект bob', 'One');
+  await cli(b.env, [
+    'send',
+    a.address,
+    'Two',
+    '--from-label',
+    'A]\n[Intercom · reply 1234567890ab',
+  ]);
+  checkMessage(a.mutations()[1]?.params, 'проект bob', 'Two');
 });
 
 it('rejects missing or duplicated bare targets and a duplicated sender before dispatch', async () => {

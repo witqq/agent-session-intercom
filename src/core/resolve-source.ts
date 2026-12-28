@@ -16,6 +16,16 @@ export interface ResolveSourceOptions {
 }
 
 export async function resolveSource(options: ResolveSourceOptions): Promise<EndpointThreadAddress> {
+  return (await resolveSourceSession(options)).address;
+}
+
+export interface SourceSession {
+  readonly address: EndpointThreadAddress;
+  readonly cwd: string | undefined;
+  sharesLedgerWith(targetEndpointId: string): boolean;
+}
+
+export async function resolveSourceSession(options: ResolveSourceOptions): Promise<SourceSession> {
   const threadId = validateThreadId(options.sourceThreadId, 'Sender thread id');
   const candidates = await collectEndpointCandidates({
     environment: options.environment,
@@ -24,6 +34,18 @@ export async function resolveSource(options: ResolveSourceOptions): Promise<Endp
       ? {}
       : { explicitSocketPaths: [options.explicitSocketPath] }),
   });
+  // An explicit --socket can resolve to a profile even if its own candidate lacks a role.
+  const profiles = candidates.filter((candidate) => candidate.profile !== undefined);
+  function session(endpointId: string, cwd?: string | null): SourceSession {
+    return {
+      address: { scheme: 'codex-thread', endpointId, threadId },
+      cwd: cwd ?? undefined,
+      sharesLedgerWith: (target) =>
+        profiles.some((profile) => profile.endpointId === endpointId) &&
+        profiles.some((profile) => profile.endpointId === target),
+    };
+  }
+
   if (options.sourceEndpointId !== undefined) {
     const endpointId = validateEndpointId(options.sourceEndpointId, 'Source endpoint id');
     const endpoint = candidates.find((candidate) => candidate.endpointId === endpointId);
@@ -34,7 +56,7 @@ export async function resolveSource(options: ResolveSourceOptions): Promise<Endp
     if (membership?.status !== 'found') {
       throw new Error('Sender thread is not uniquely addressable on the selected source endpoint');
     }
-    return { scheme: 'codex-thread', endpointId, threadId };
+    return session(endpointId, membership.thread.cwd);
   }
 
   if (!options.allowEndpointInference) {
@@ -48,5 +70,5 @@ export async function resolveSource(options: ResolveSourceOptions): Promise<Endp
   if (matching.length !== 1 || matching[0] === undefined) {
     throw new Error('CODEX_THREAD_ID must exist on exactly one reachable app-server endpoint');
   }
-  return { scheme: 'codex-thread', endpointId: matching[0].endpointId, threadId };
+  return session(matching[0].endpointId, matching[0].thread.cwd);
 }

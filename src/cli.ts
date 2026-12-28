@@ -24,7 +24,7 @@ import {
 } from './core/register-endpoint.js';
 import { deliverReliably } from './core/reliable-delivery.js';
 import { prepareReplyDelivery } from './core/reply-message.js';
-import { resolveSource } from './core/resolve-source.js';
+import { resolveSourceSession, type SourceSession } from './core/resolve-source.js';
 import { createPairedDispatcher, dispatchSerializedMessage } from './core/send-message.js';
 import {
   inspectThreadMembership,
@@ -47,6 +47,8 @@ import {
   validateRetryPolicy,
 } from './domain/delivery.js';
 import { serializeEnvelopeV2, type IntercomEnvelopeV2 } from './domain/envelope.js';
+import { findByReplyCode, isReplyCode } from './domain/reply-code.js';
+import { formatPairedMessage } from './paired-message.js';
 import {
   createEndpointCandidate,
   type EndpointCandidate,
@@ -104,15 +106,27 @@ interface ReplyOptions extends SendOptions {}
 
 type EndpointOutputOptions = OutputOptions;
 
+async function originalDelivery(store: LocalStateStore, reference: string) {
+  if (!isReplyCode(reference)) return store.getDelivery(validateMessageId(reference));
+  const state = await store.read();
+  return state.schemaVersion === 1 ? undefined : findByReplyCode(state.deliveries, reference);
+}
+
 function createDispatch(
   environment: EnvironmentConfig,
   endpoint: EndpointCandidate,
+  source: SourceSession,
+  projectOverride: string | undefined,
   onConnected?: () => Promise<void>,
 ) {
   const dispatch = environment.peerSocketPath
     ? createPairedDispatcher()
     : dispatchSerializedMessage;
+  let text: string | undefined;
   return async (envelope: IntercomEnvelopeV2) => {
+    text ??= source.sharesLedgerWith(endpoint.endpointId)
+      ? await formatPairedMessage(envelope, source.cwd, projectOverride)
+      : serializeEnvelopeV2(envelope);
     const client = new AppServerClient({
       socketPath: endpoint.socketPath,
       requestTimeoutMs: environment.requestTimeoutMs,
@@ -120,7 +134,7 @@ function createDispatch(
     try {
       await client.connect();
       await onConnected?.();
-      return await dispatch(client, envelope.target.threadId, serializeEnvelopeV2(envelope));
+      return await dispatch(client, envelope.target.threadId, text);
     } finally {
       await client.close();
     }
@@ -144,7 +158,7 @@ function printValue(value: unknown, options: OutputOptions, human: string): void
 const program = new Command()
   .name('agent-session-intercom')
   .description(
-    'Use who --json to find a live address, send to endpointId:threadId, or reply by messageId',
+    'Use who --json to find a live address, send to endpointId:threadId, or reply by code or messageId',
   )
   .version(PACKAGE_VERSION)
   .exitOverride()
@@ -313,7 +327,7 @@ program
         deliveryRequestDigest(preflightRequest),
       );
     }
-    const sourceAddress = await resolveSource({
+    const source = await resolveSourceSession({
       sourceThreadId: senderThreadId,
       ...(sourceEndpointId === undefined ? {} : { sourceEndpointId }),
       allowEndpointInference: options.fromThread === undefined,
@@ -321,6 +335,7 @@ program
       store,
       ...(options.socket === undefined ? {} : { explicitSocketPath: options.socket }),
     });
+    const sourceAddress = source.address;
     const resolvedTarget = await resolveTarget({
       address: target,
       environment,
@@ -350,11 +365,17 @@ program
       retryUnknown: options.retryUnknown ?? false,
       retryPolicy,
       classifyDispatchError: classifyAppServerDispatchError,
-      dispatch: createDispatch(environment, resolvedTarget.endpoint, async () => {
-        if (options.socket !== undefined && endpointRegistration === undefined) {
-          endpointRegistration = await registerEndpointIfCapacity(store, resolvedTarget.endpoint);
-        }
-      }),
+      dispatch: createDispatch(
+        environment,
+        resolvedTarget.endpoint,
+        source,
+        options.fromProject,
+        async () => {
+          if (options.socket !== undefined && endpointRegistration === undefined) {
+            endpointRegistration = await registerEndpointIfCapacity(store, resolvedTarget.endpoint);
+          }
+        },
+      ),
     });
     const output = {
       ...result,
@@ -564,7 +585,7 @@ contactsCommand
 program
   .command('reply')
   .description('Reply to the original sender of a recorded intercom delivery')
-  .argument('<original-message-id>', 'messageId from the incoming [agent-session-intercom/v2] JSON')
+  .argument('<reference>', 'code after reply in the first [Intercom · …] line or full v2 messageId')
   .argument('<message>', 'reply text')
   .option('--from-thread <thread-id>', 'override sender thread id')
   .option('--from-endpoint <endpoint-id>', 'canonical sender app-server endpoint id')
@@ -579,9 +600,8 @@ program
   .option('--retry-unknown', 'explicitly authorize one retry of an unknown reply')
   .option('--json', 'emit one JSON result')
   .option('--ndjson', 'emit a JSON line')
-  .action(async (originalMessageIdInput: string, message: string, options: ReplyOptions) => {
+  .action(async (reference: string, message: string, options: ReplyOptions) => {
     assertOutputMode(options);
-    const originalMessageId = validateMessageId(originalMessageIdInput);
     const validatedMessage = nonBlankTextSchema.parse(message);
     const messageId = validateMessageId(options.messageId);
     const ttlMs = validatePositiveSafeInteger(Number(options.ttlMs), '--ttl-ms');
@@ -602,7 +622,7 @@ program
       );
     }
     const store = new LocalStateStore(environment.statePath);
-    const original = await store.getDelivery(originalMessageId);
+    const original = await originalDelivery(store, reference);
     if (original === undefined) {
       throw new Error('Original delivery record was not found');
     }
@@ -635,13 +655,14 @@ program
         deliveryRequestDigest(preflightRequest),
       );
     }
-    const sourceAddress = await resolveSource({
+    const source = await resolveSourceSession({
       sourceThreadId: senderThreadId,
       ...(sourceEndpointId === undefined ? {} : { sourceEndpointId }),
       allowEndpointInference: options.fromThread === undefined,
       environment,
       store,
     });
+    const sourceAddress = source.address;
     const sender = {
       kind: 'codex-agent' as const,
       threadId: senderThreadId,
@@ -665,7 +686,7 @@ program
       retryUnknown: options.retryUnknown ?? false,
       retryPolicy,
       classifyDispatchError: classifyAppServerDispatchError,
-      dispatch: createDispatch(environment, targetEndpoint),
+      dispatch: createDispatch(environment, targetEndpoint, source, options.fromProject),
     });
     const output = {
       ...result,
